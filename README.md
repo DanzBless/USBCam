@@ -1,6 +1,6 @@
-# USBCam — Use your Android phone as a USB webcam for PC / OBS
+# USBCam — Use your Android phone as a USB & Wi-Fi webcam for PC / OBS
 
-> **100% free & open source** (GPL-3.0). No ads, no account, no internet required — everything goes over the USB cable.
+> **100% free & open source** (GPL-3.0). No ads, no account, no internet required — stream over **USB cable** or **Wi-Fi (LAN)** with hardware **H.264 / HEVC** clarity.
 
 ## ⬇️ Download (Windows & Android)
 
@@ -94,7 +94,7 @@ adb install -r android\app\build\usbcam.apk
 
 ```bat
 python -m venv .venv
-.venv\Scripts\pip install PySide6 pyvirtualcam numpy pyinstaller
+.venv\Scripts\pip install PySide6 av pyvirtualcam numpy pyinstaller
 .venv\Scripts\pyinstaller --noconfirm --clean USBCam.spec
 ```
 

@@ -1,27 +1,17 @@
 #!/usr/bin/env python3
 """
-USBCam receiver — shows the phone camera over USB in a borderless, freely
-resizable window (for OBS Window Capture).
+USBCam receiver — shows the phone camera over USB or Wi-Fi in a borderless,
+freely resizable window (for OBS Window Capture or Virtual Camera).
 
-- Finds adb automatically: bundled copy first, then the standard SDK folders,
-  then PATH. If adb is nowhere to be found it downloads the official Android
-  platform-tools once, so a fresh Windows install works with no setup.
-- Runs `adb reverse tcp:PORT tcp:PORT` every few seconds (heals cable replugs),
-  and listens on 127.0.0.1:PORT.
-- Protocol per frame (little-endian): u32 payloadLength, then payloadLength bytes;
-  payload = 1 camera byte (0=back, 1=front) + JPEG bytes.
-- Never buffers: on every connect it resyncs at the stream head, so latency
-  never grows. The window draws ONLY the video — nothing else, ever.
-- When there is no video yet, the window shows a readable status/error message
-  instead of a silent black rectangle (so "adb missing", "unauthorized",
-  "no phone" and "open the phone app" all look different).
-- Everything is written to %LOCALAPPDATA%\\USBCam\\usbcam.log for support.
-
-Controls (right-click anywhere):
-    Always on top / Mirror / Flip vertical / Fullscreen / vcam /
-    Open log file / Close
-    Esc leaves fullscreen, F11 toggles it, left-drag moves the window.
+Features:
+- Supports BOTH USB (`adb reverse tcp:8420 tcp:8420`) and Wireless Wi-Fi LAN
+  with automatic UDP LAN discovery (port 8421) + manual IP / ADB Wi-Fi support.
+- Supports Hardware H.264, HEVC (H.265), and legacy/extended JPEG streams.
+- HiDPI-aware rendering + optional PC sharpen filter + rotation/mirror/flip.
+- Bidirectional remote camera control (switch camera, resolution, codec,
+  quality, fps, focus lock, torch) over both USB and Wi-Fi.
 """
+import json
 import logging
 import os
 import shutil
@@ -37,29 +27,64 @@ import zipfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QMainWindow, QMenu
+from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QActionGroup, QColor, QFont, QImage, QPainter, QPixmap, QTransform
+from PySide6.QtWidgets import QApplication, QInputDialog, QMainWindow, QMenu
 
 try:
     import numpy as np
-    import pyvirtualcam
-    VIRTUAL_CAM_AVAILABLE = True
+    NUMPY_AVAILABLE = True
 except ImportError:
+    np = None
+    NUMPY_AVAILABLE = False
+
+try:
+    import av
+    AV_AVAILABLE = True
+except ImportError:
+    av = None
+    AV_AVAILABLE = False
+
+try:
+    import pyvirtualcam
+    VIRTUAL_CAM_AVAILABLE = NUMPY_AVAILABLE
+except ImportError:
+    pyvirtualcam = None
     VIRTUAL_CAM_AVAILABLE = False
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "2.0.0"
 PORT = 8420
+DISCOVERY_PORT = 8421
 CHUNK = 256 * 1024
 
-# platform-tools zip (adb.exe + its DLLs). Our own GitHub asset is tried first
-# because dl.google.com is blocked on some networks (e.g. Iran).
+MAGIC_VIDEO = 0x55
+MAGIC_META = 0x56
+CODEC_JPEG = 1
+CODEC_H264 = 2
+CODEC_HEVC = 3
+FLAG_CONFIG = 0x08
+FLAG_KEYFRAME = 0x10
+
+CODEC_NAMES = {
+    CODEC_JPEG: "JPEG",
+    CODEC_H264: "H.264",
+    CODEC_HEVC: "HEVC",
+}
+
+SIZE_LABELS = [
+    (0, "480p (640x480)"),
+    (1, "720p HD (1280x720)"),
+    (2, "1080p Full HD (1920x1080)"),
+    (3, "1440p 2K (2560x1440)"),
+    (4, "2160p 4K (3840x2160)"),
+]
+
 PLATFORM_TOOLS_URLS = (
+    "https://github.com/DanzBless/USBCam/releases/latest/download/platform-tools-win.zip",
     "https://github.com/studiospike/USBCam/releases/latest/download/platform-tools-win.zip",
     "https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
 )
 
-# Prevent console windows from flashing on every adb call in the windowed exe.
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
@@ -68,14 +93,12 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # ---------------------------------------------------------------------------
 
 def app_dir() -> Path:
-    """Folder the exe (or receiver.py) lives in."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 
 
 def data_dir() -> Path:
-    """Writable per-user folder (never Program Files / the extracted temp dir)."""
     base = os.environ.get("LOCALAPPDATA") or str(Path.home())
     return Path(base) / "USBCam"
 
@@ -111,23 +134,119 @@ def setup_logging():
 
 
 # ---------------------------------------------------------------------------
+# network helpers & wireless LAN discovery
+# ---------------------------------------------------------------------------
+
+def get_local_ipv4_addresses():
+    """Return non-loopback local IPv4 addresses, primary default-route IP first."""
+    ips = []
+    # Primary outbound interface IP (no packets sent)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127."):
+            ips.append(ip)
+    except OSError:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips
+
+
+class WifiDiscoveryThread(threading.Thread):
+    """Broadcasts PC presence on UDP 8421 and replies to phone discovery probes."""
+
+    def __init__(self, tcp_port=PORT, discovery_port=DISCOVERY_PORT):
+        super().__init__(name="wifi-discovery", daemon=True)
+        self.tcp_port = tcp_port
+        self.discovery_port = discovery_port
+        self._stop = False
+        self._sock = None
+        self.hostname = socket.gethostname()
+
+    def stop(self):
+        self._stop = True
+        if self._sock:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def _beacon_bytes(self):
+        ips = ",".join(get_local_ipv4_addresses())
+        msg = f"USBCAM_PC|{self.hostname}|{self.tcp_port}|{ips}\n"
+        return msg.encode("utf-8")
+
+    def run(self):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(("0.0.0.0", self.discovery_port))
+            sock.settimeout(0.5)
+            self._sock = sock
+        except OSError as exc:
+            LOG.warning("Wi-Fi discovery socket unavailable on UDP %d: %s", self.discovery_port, exc)
+            return
+
+        last_beacon = 0.0
+        while not self._stop:
+            now = time.time()
+            if now - last_beacon >= 2.0:
+                last_beacon = now
+                payload = self._beacon_bytes()
+                try:
+                    sock.sendto(payload, ("255.255.255.255", self.discovery_port))
+                except OSError:
+                    pass
+                for ip in get_local_ipv4_addresses():
+                    parts = ip.split(".")
+                    if len(parts) == 4:
+                        bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+                        try:
+                            sock.sendto(payload, (bcast, self.discovery_port))
+                        except OSError:
+                            pass
+
+            try:
+                data, addr = sock.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            text = data.decode("utf-8", errors="ignore").strip()
+            if text.startswith("USBCAM_DISCOVER"):
+                try:
+                    sock.sendto(self._beacon_bytes(), addr)
+                except OSError:
+                    pass
+
+
+# ---------------------------------------------------------------------------
 # adb discovery / bootstrap
 # ---------------------------------------------------------------------------
 
 def run_quiet(cmd, **kw):
-    """subprocess.run without any visible console window (Windows)."""
     kw.setdefault("creationflags", CREATE_NO_WINDOW)
     return subprocess.run(cmd, **kw)
 
 
 def _candidate_adb_paths():
-    """Every place an adb.exe could reasonably live, best first."""
     dirs = []
     meipass = _meipass_dir()
     if meipass:
-        dirs.append(meipass)          # PyInstaller onefile bundle
-    dirs.append(app_dir())            # next to the exe / source tree
-    dirs.append(data_dir())           # our own downloaded copy
+        dirs.append(meipass)
+    dirs.append(app_dir())
+    dirs.append(data_dir())
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if sdk:
         dirs.append(Path(sdk))
@@ -161,7 +280,6 @@ def _adb_works(path) -> bool:
 
 
 def find_adb():
-    """Return a working adb path, or None."""
     for path in _candidate_adb_paths():
         if path.is_file() and _adb_works(path):
             return str(path)
@@ -169,18 +287,12 @@ def find_adb():
 
 
 def _download_platform_tools(progress=None) -> str:
-    """Download + unzip platform-tools into %LOCALAPPDATA%\\USBCam.
-
-    `progress(done, total)` is called while downloading (total may be 0).
-    Returns the adb path, or raises on failure.
-    """
     dest = data_dir()
     dest.mkdir(parents=True, exist_ok=True)
     archive = dest / "platform-tools.zip"
 
     def _fetch(url, context):
-        with urllib.request.urlopen(url, timeout=60,
-                                    context=context) as resp, \
+        with urllib.request.urlopen(url, timeout=60, context=context) as resp, \
                 open(archive, "wb") as out:
             try:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -203,8 +315,6 @@ def _download_platform_tools(progress=None) -> str:
             _fetch(url, ssl.create_default_context())
             break
         except ssl.SSLError:
-            # Some frozen builds have no CA bundle. The URLs are fixed and
-            # HTTPS, so fall back rather than leaving the user with no adb.
             LOG.warning("SSL verification failed for %s; retrying unverified", url)
             archive.unlink(missing_ok=True)
             try:
@@ -212,7 +322,6 @@ def _download_platform_tools(progress=None) -> str:
                 break
             except Exception as exc:
                 last_error = exc
-                LOG.warning("download failed from %s: %s", url, exc)
         except Exception as exc:
             last_error = exc
             LOG.warning("download failed from %s: %s", url, exc)
@@ -234,12 +343,7 @@ def _download_platform_tools(progress=None) -> str:
     return str(adb)
 
 
-# ---------------------------------------------------------------------------
-# adb keep-alive thread
-# ---------------------------------------------------------------------------
-
 def parse_device_states(output: str):
-    """States from `adb devices` output: attached / unauthorized / offline …"""
     states = []
     for line in (output or "").splitlines():
         line = line.strip()
@@ -253,49 +357,66 @@ def parse_device_states(output: str):
 
 
 class AdbSetupThread(QThread):
-    """Finds/bootstraps adb, runs `adb reverse`, and keeps it alive."""
+    """Finds/bootstraps adb, maintains `adb reverse`, and reports USB + Wi-Fi readiness."""
     status = Signal(str)
 
     def __init__(self, port=PORT):
         super().__init__()
         self.port = port
         self._stop = False
+        self.adb_path = None
 
     def _progress(self, done, total):
         if total:
             pct = min(99, int(done * 100 / total))
             self.status.emit(
                 f"Downloading adb (Android platform-tools)... {pct}%\n"
-                "This happens only once.")
+                "Wi-Fi streaming already works while this finishes.")
         else:
             self.status.emit(
                 f"Downloading adb (Android platform-tools)... {done // 1024} KB\n"
-                "This happens only once.")
+                "Wi-Fi streaming already works while this finishes.")
+
+    @staticmethod
+    def _wifi_banner() -> str:
+        ips = get_local_ipv4_addresses()
+        host = socket.gethostname()
+        if ips:
+            return f"Wi-Fi ready: open USBCam on phone -> tap \"{host}\" or enter {ips[0]}:{PORT}"
+        return "Wi-Fi ready: connect phone & PC to same Wi-Fi and open USBCam on phone"
+
+    def connect_wifi_adb(self, addr: str) -> str:
+        adb = self.adb_path or find_adb()
+        if not adb:
+            return "adb not available yet"
+        try:
+            res = run_quiet([adb, "connect", addr.strip()], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=10)
+            out = res.stdout.decode(errors="replace").strip()
+            return out or "done"
+        except Exception as exc:
+            return str(exc)
 
     def run(self):
-        self.status.emit("Looking for adb...")
+        self.status.emit(f"Ready for Wi-Fi or USB...\n{self._wifi_banner()}")
         adb = find_adb()
         if not adb:
             LOG.info("adb not found locally; downloading platform-tools")
-            self.status.emit(
-                "adb not found - downloading Android platform-tools...\n"
-                "This happens only once; keep the PC online.")
             try:
                 adb = _download_platform_tools(self._progress)
             except Exception as exc:
-                LOG.exception("platform-tools download failed")
-                self.status.emit(
-                    "Could not find or download adb.\n"
-                    "Install Android platform-tools, then restart USBCam.\n"
-                    f"({exc})")
+                LOG.warning("platform-tools download failed (Wi-Fi still usable): %s", exc)
+                while not self._stop:
+                    self.status.emit(
+                        f"Wi-Fi mode active (USB adb unavailable: {exc})\n"
+                        f"{self._wifi_banner()}")
+                    for _ in range(100):
+                        if self._stop:
+                            return
+                        time.sleep(0.05)
                 return
-            if not _adb_works(adb):
-                self.status.emit(
-                    "Downloaded adb, but it does not run on this PC.\n"
-                    "Install Android platform-tools manually.")
-                return
-            LOG.info("downloaded adb to %s", adb)
 
+        self.adb_path = adb
         LOG.info("using adb: %s", adb)
         while not self._stop:
             try:
@@ -310,33 +431,28 @@ class AdbSetupThread(QThread):
                     run_quiet([adb, "reverse", f"tcp:{self.port}", f"tcp:{self.port}"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=10)
-                    LOG.info("phone connected (adb reverse refreshed)")
                     self.status.emit(
                         "Phone connected - waiting for video.\n"
-                        "Open the USBCam app on your phone (it starts streaming).")
+                        "Open the USBCam app on your phone (USB or Wi-Fi).\n"
+                        f"{self._wifi_banner()}")
                 elif "unauthorized" in states:
-                    LOG.info("phone is unauthorized")
                     self.status.emit(
-                        "Phone found, but USB debugging is not authorized.\n"
-                        'Unlock the phone, tap "Allow" on the USB debugging prompt,\n'
-                        "then reconnect the cable.")
+                        "USB debugging not authorized (tap Allow on phone).\n"
+                        f"{self._wifi_banner()}")
                 elif "offline" in states:
-                    LOG.info("phone is offline")
                     self.status.emit(
-                        "Phone is offline in adb.\n"
-                        "Reconnect the cable, or run: adb kill-server")
+                        "Phone is offline in adb (reconnect USB or use Wi-Fi).\n"
+                        f"{self._wifi_banner()}")
                 else:
-                    LOG.info("no adb device attached")
                     self.status.emit(
-                        "No phone detected.\n"
-                        "1) Connect the USB cable (file transfer mode is fine)\n"
-                        "2) Enable Developer options → USB debugging\n"
-                        '3) Accept the "Allow USB debugging" prompt on the phone')
+                        "Waiting for phone (USB or Wi-Fi)\n"
+                        f"{self._wifi_banner()}\n"
+                        "USB: connect cable with USB debugging enabled")
             except Exception as exc:
                 LOG.exception("adb loop error")
-                self.status.emit(f"adb error: {exc}")
+                self.status.emit(f"adb error: {exc}\n{self._wifi_banner()}")
 
-            for _ in range(100):  # sleep 5 s in small steps so stop stays responsive
+            for _ in range(100):
                 if self._stop:
                     return
                 time.sleep(0.05)
@@ -346,34 +462,103 @@ class AdbSetupThread(QThread):
 
 
 # ---------------------------------------------------------------------------
-# frame server
+# image processing helpers
+# ---------------------------------------------------------------------------
+
+def apply_sharpen_rgb(arr):
+    """Fast subtle unsharp-mask sharpening on an (H, W, 3) uint8 RGB array."""
+    if not NUMPY_AVAILABLE or arr.shape[0] < 3 or arr.shape[1] < 3:
+        return arr
+    # Integer math avoids float allocation for 1080p/4K frames:
+    # out = clip(arr + 0.35 * (arr - box_blur_neighbors))
+    center = arr[1:-1, 1:-1].astype(np.int16)
+    blur = (
+        arr[:-2, 1:-1].astype(np.int16)
+        + arr[2:, 1:-1].astype(np.int16)
+        + arr[1:-1, :-2].astype(np.int16)
+        + arr[1:-1, 2:].astype(np.int16)
+    ) >> 2
+    sharp = center + ((center - blur) * 35 // 100)
+    out = arr.copy()
+    out[1:-1, 1:-1] = np.clip(sharp, 0, 255).astype(np.uint8)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# frame server + H.264 / HEVC / JPEG decoder
 # ---------------------------------------------------------------------------
 
 class FrameReader(threading.Thread):
-    """TCP server on 127.0.0.1:PORT (the phone connects via `adb reverse`).
-    Keeps only the newest complete JPEG for the GUI thread."""
+    """TCP server on 0.0.0.0:PORT accepting both USB (`127.0.0.1`) and Wi-Fi phones."""
 
-    def __init__(self, host="127.0.0.1", port=PORT):
-        super().__init__(daemon=True)
+    def __init__(self, host="0.0.0.0", port=PORT):
+        super().__init__(name="frame-reader", daemon=True)
         self.server = None
-        self.sock = None          # current phone connection (for status display)
+        self.sock = None
+        self._sock_lock = threading.Lock()
         self.lock = threading.Lock()
-        self.current = None       # latest full frame (bytes, JPEG)
+        self.current = None        # QImage (detached RGB888)
         self.counter = 0
         self.host = host
         self.port = port
         self.stop_flag = False
-        self.error = None         # set if the listening socket could not open
+        self.error = None
+
+        self.transport_label = ""
+        self.active_codec = CODEC_JPEG
+        self.meta = {}
+        self.sharpen_enabled = False
+        self.manual_rot = None     # None = auto from phone, else 0/90/180/270
+
+        self._codec_ctx = None
+        self._decoder_codec_id = None
+        self._config_bytes = b""
 
     def stop(self):
         self.stop_flag = True
-        for s in (self.sock, self.server):
+        with self._sock_lock:
+            socks = (self.sock, self.server)
+        for s in socks:
             try:
                 if s:
                     s.shutdown(socket.SHUT_RDWR)
                     s.close()
             except OSError:
                 pass
+
+    def send_command(self, cmd_kv: str) -> bool:
+        """Send a live control command back to the connected phone (USB or Wi-Fi)."""
+        with self._sock_lock:
+            s = self.sock
+        if s is None:
+            return False
+        try:
+            msg = f"CMD {cmd_kv.strip()}\n".encode("utf-8")
+            s.sendall(msg)
+            return True
+        except OSError:
+            return False
+
+    def _reset_decoder(self):
+        self._codec_ctx = None
+        self._decoder_codec_id = None
+        self._config_bytes = b""
+
+    def _ensure_decoder(self, codec_id: int):
+        if not AV_AVAILABLE:
+            return None
+        if self._codec_ctx is not None and self._decoder_codec_id == codec_id:
+            return self._codec_ctx
+        name = "h264" if codec_id == CODEC_H264 else "hevc"
+        ctx = av.CodecContext.create(name, "r")
+        ctx.thread_type = "AUTO"
+        try:
+            ctx.flags |= av.codec.context.Flags.low_delay
+        except Exception:
+            pass
+        self._codec_ctx = ctx
+        self._decoder_codec_id = codec_id
+        return ctx
 
     def run(self):
         try:
@@ -390,42 +575,149 @@ class FrameReader(threading.Thread):
 
         while not self.stop_flag:
             try:
-                conn, _ = self.server.accept()
+                conn, addr = self.server.accept()
             except OSError:
                 break
+
+            peer_ip = addr[0] if addr else ""
+            transport = "USB" if peer_ip in ("127.0.0.1", "::1") else f"Wi-Fi ({peer_ip})"
+            LOG.info("phone stream connected via %s", transport)
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                conn.settimeout(3)
-                self.sock = conn
-                with self.lock:           # fresh start: throw away stale frames
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                conn.settimeout(4.0)
+                with self._sock_lock:
+                    self.sock = conn
+                self._reset_decoder()
+                with self.lock:
+                    self.transport_label = transport
                     self.current = None
                     self.counter = 0
+                if not AV_AVAILABLE:
+                    # Ask phone to use JPEG when PyAV is not available
+                    self.send_command("codec=1")
                 while not self.stop_flag:
                     self.read_frame(conn)
-            except OSError:
-                pass
+            except OSError as exc:
+                LOG.info("phone stream disconnected (%s): %s", transport, exc)
             finally:
+                with self._sock_lock:
+                    if self.sock is conn:
+                        self.sock = None
                 try:
                     conn.close()
                 except OSError:
                     pass
-                self.sock = None
+                with self.lock:
+                    self.transport_label = ""
 
     def read_frame(self, s):
-        header = self.recv_exact(s, 4)          # any error here -> reconnect+resync
+        header = self.recv_exact(s, 4)
         (length,) = struct.unpack("<I", header)
-        if length <= 1 or length > 20 * 1024 * 1024:
-            raise OSError("bad frame length")
+        if length <= 1 or length > 25 * 1024 * 1024:
+            raise OSError(f"bad frame length: {length}")
         payload = self.recv_exact(s, length)
-        with self.lock:
-            self.current = payload[1:]          # strip camera byte; payload = JPEG
-            self.counter += 1
+
+        tag = payload[0]
+        if tag == MAGIC_META:
+            try:
+                meta = json.loads(payload[1:].decode("utf-8"))
+                with self.lock:
+                    self.meta = meta
+            except Exception:
+                pass
+            return
+
+        if tag == MAGIC_VIDEO:
+            if len(payload) < 4:
+                return
+            codec_id = payload[1]
+            flags = payload[2]
+            rot_idx = (flags >> 1) & 0x03
+            is_config = bool(flags & FLAG_CONFIG)
+            is_key = bool(flags & FLAG_KEYFRAME)
+            data = payload[3:]
+        else:
+            # Legacy JPEG packet: payload[0] = facing (0/1), payload[1:] = JPEG
+            codec_id = CODEC_JPEG
+            rot_idx = 0
+            is_config = False
+            is_key = True
+            data = payload[1:]
+
+        img = self._decode_packet(codec_id, rot_idx, is_config, is_key, data)
+        if img is not None and not img.isNull():
+            with self.lock:
+                self.active_codec = codec_id
+                self.current = img
+                self.counter += 1
+
+    def _decode_packet(self, codec_id: int, rot_idx: int, is_config: bool,
+                       is_key: bool, data: bytes):
+        effective_rot = (self.manual_rot // 90) if self.manual_rot is not None else rot_idx
+
+        if codec_id == CODEC_JPEG:
+            img = QImage.fromData(data, "JPEG")
+            if img.isNull():
+                return None
+            if effective_rot:
+                t = QTransform().rotate(effective_rot * 90)
+                img = img.transformed(t, Qt.SmoothTransformation)
+            if self.sharpen_enabled and NUMPY_AVAILABLE:
+                rgb_img = img.convertToFormat(QImage.Format_RGB888)
+                w, h = rgb_img.width(), rgb_img.height()
+                arr = np.frombuffer(rgb_img.constBits(), dtype=np.uint8)
+                arr = arr.reshape(h, rgb_img.bytesPerLine())[:, : w * 3].reshape(h, w, 3)
+                sharp = apply_sharpen_rgb(arr)
+                return QImage(sharp.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            return img
+
+        if not AV_AVAILABLE:
+            return None
+
+        ctx = self._ensure_decoder(codec_id)
+        if ctx is None:
+            return None
+
+        if is_config:
+            self._config_bytes = data
+            try:
+                ctx.decode(av.Packet(data))
+            except Exception:
+                pass
+            return None
+
+        packet_bytes = data
+        if is_key and self._config_bytes:
+            # Prepending SPS/PPS/VPS on keyframe makes mid-stream joins instant
+            packet_bytes = self._config_bytes + data
+            self._config_bytes = b""
+
+        try:
+            frames = ctx.decode(av.Packet(packet_bytes))
+        except Exception as exc:
+            LOG.debug("video decode error (%s), requesting IDR: %s",
+                      CODEC_NAMES.get(codec_id, codec_id), exc)
+            self.send_command("idr=1")
+            return None
+
+        if not frames:
+            return None
+
+        vf = frames[-1]
+        rgb = vf.to_ndarray(format="rgb24")
+        if effective_rot:
+            rgb = np.ascontiguousarray(np.rot90(rgb, k=-effective_rot))
+        if self.sharpen_enabled:
+            rgb = apply_sharpen_rgb(rgb)
+        h, w, _ = rgb.shape
+        return QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
 
     @staticmethod
     def recv_exact(s, n):
         chunks = []
         while n > 0:
-            chunk = s.recv(min(n, CHUNK))       # timeout/close raise OSError
+            chunk = s.recv(min(n, CHUNK))
             if not chunk:
                 raise OSError("closed")
             chunks.append(chunk)
@@ -434,7 +726,7 @@ class FrameReader(threading.Thread):
 
     def get_frame(self):
         with self.lock:
-            return self.current, self.counter
+            return self.current, self.counter, self.transport_label, self.active_codec, self.meta
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +740,10 @@ class VideoWindow(QMainWindow):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setMinimumSize(160, 90)
-        self.setMouseTracking(True)   # cursor feedback on edges without buttons held
+        self.setMouseTracking(True)
+
+        self.discovery = WifiDiscoveryThread()
+        self.discovery.start()
 
         self.reader = FrameReader()
         self.reader.start()
@@ -461,6 +756,7 @@ class VideoWindow(QMainWindow):
         self.flip_v = False
         self._last_counter = -1
         self._pixmap = None
+        self._last_image = None
         self._drag_offset = None
         self._resize_mode = None
         self._resize_from = None
@@ -470,8 +766,10 @@ class VideoWindow(QMainWindow):
         self._fps = 0.0
         self._status = "Starting..."
         self._last_frame_at = 0.0
+        self._transport = ""
+        self._codec_id = CODEC_JPEG
+        self._phone_meta = {}
 
-        # Virtual camera (OBS Virtual Camera / Meet / Zoom …) — off by default.
         self._vcam = None
         self._vcam_error = None
         if not VIRTUAL_CAM_AVAILABLE:
@@ -480,7 +778,7 @@ class VideoWindow(QMainWindow):
         self._set_status(self._status)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(15)
+        self.timer.start(10)
 
     # ---------- status / title ----------
     def _set_status(self, msg):
@@ -510,24 +808,31 @@ class VideoWindow(QMainWindow):
             self._paint_message(p)
             return
 
-        scaled = self._pixmap.scaled(self.size(), Qt.KeepAspectRatio,
+        dpr = self.devicePixelRatioF()
+        target_px = QSize(max(1, round(self.width() * dpr)),
+                          max(1, round(self.height() * dpr)))
+        scaled = self._pixmap.scaled(target_px, Qt.KeepAspectRatio,
                                      Qt.SmoothTransformation)
-        x = (self.width() - scaled.width()) // 2
-        y = (self.height() - scaled.height()) // 2
+        scaled.setDevicePixelRatio(dpr)
+
+        logical_w = scaled.width() / dpr
+        logical_h = scaled.height() / dpr
+        x = (self.width() - logical_w) / 2.0
+        y = (self.height() - logical_h) / 2.0
+
         sx = -1.0 if self.mirrored else 1.0
         sy = -1.0 if self.flip_v else 1.0
         if sx != 1.0 or sy != 1.0:
             p.save()
-            p.translate(x + (scaled.width() if sx < 0 else 0),
-                        y + (scaled.height() if sy < 0 else 0))
+            p.translate(x + (logical_w if sx < 0 else 0.0),
+                        y + (logical_h if sy < 0 else 0.0))
             p.scale(sx, sy)
             p.drawPixmap(0, 0, scaled)
             p.restore()
         else:
-            p.drawPixmap(x, y, scaled)
+            p.drawPixmap(int(round(x)), int(round(y)), scaled)
 
     def _paint_message(self, p):
-        """Draw a readable status/error while there is no video yet."""
         w, h = self.width(), self.height()
         margin = max(16, min(48, w // 12))
 
@@ -537,17 +842,17 @@ class VideoWindow(QMainWindow):
         title_font.setBold(True)
         p.setFont(title_font)
         p.drawText(QRect(margin, margin, w - 2 * margin, 60),
-                   Qt.AlignHCenter | Qt.AlignTop, "USBCam")
+                   Qt.AlignHCenter | Qt.AlignTop, f"USBCam {APP_VERSION} (USB + Wi-Fi)")
 
         body_font = QFont()
-        body_font.setPointSize(max(9, min(16, w // 64)))
+        body_font.setPointSize(max(9, min(15, w // 64)))
         p.setFont(body_font)
 
         msg = self._status
         if self.reader.error:
             msg = self.reader.error
 
-        body_rect = QRect(margin, margin + 60, w - 2 * margin, h - margin - 120)
+        body_rect = QRect(margin, margin + 64, w - 2 * margin, h - margin - 120)
         p.setPen(QColor(225, 225, 225))
         p.drawText(body_rect,
                    Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, msg)
@@ -568,12 +873,16 @@ class VideoWindow(QMainWindow):
                 self.update()
             return
 
-        frame, counter = self.reader.get_frame()
-        if counter == self._last_counter:
+        img, counter, transport, codec_id, meta = self.reader.get_frame()
+        if counter == self._last_counter or img is None:
             return
         self._last_counter = counter
-        img = QImage.fromData(frame, "JPEG")
+        self._transport = transport
+        self._codec_id = codec_id
+        self._phone_meta = meta
+
         if not img.isNull():
+            self._last_image = img
             self._pixmap = QPixmap.fromImage(img)
             self._last_frame_at = time.time()
             self._fps_frames += 1
@@ -582,26 +891,29 @@ class VideoWindow(QMainWindow):
                 self._fps = self._fps_frames / (now - self._fps_t0)
                 self._fps_frames = 0
                 self._fps_t0 = now
-                w, h = self._pixmap.width(), self._pixmap.height()
+                w, h = img.width(), img.height()
+                cname = CODEC_NAMES.get(codec_id, "?")
+                tlabel = transport or "Connected"
                 self.setWindowTitle(
-                    f"USBCam {APP_VERSION} - {self._status.splitlines()[0]} - "
-                    f"{w}x{h} @ {self._fps:.0f} fps")
+                    f"USBCam {APP_VERSION} - {tlabel} - {cname} {w}x{h} @ {self._fps:.0f} fps")
             self._send_to_vcam(img)
             self.update()
 
     # ---------- virtual camera ----------
     def _send_to_vcam(self, img):
-        """Forward the current frame to the virtual camera, if active."""
         if self._vcam is None:
             return
         try:
             w, h = self._vcam.width, self._vcam.height
-            scaled = img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            scaled = scaled.convertToFormat(QImage.Format_BGR888)  # returns NEW image!
+            scaled = img
+            if img.width() != w or img.height() != h:
+                scaled = img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            if scaled.format() != QImage.Format_RGB888:
+                scaled = scaled.convertToFormat(QImage.Format_RGB888)
             buf = scaled.constBits()
             arr = np.frombuffer(buf, dtype=np.uint8)
             arr = arr.reshape(scaled.height(), scaled.bytesPerLine())[:, : w * 3]
-            arr = arr.reshape(h, w, 3)   # pyvirtualcam wants (h, w, 3)
+            arr = arr.reshape(h, w, 3)
             self._vcam.send(np.ascontiguousarray(arr))
         except Exception as e:
             LOG.exception("virtual camera send failed")
@@ -617,8 +929,7 @@ class VideoWindow(QMainWindow):
         if self._pixmap is None:
             self._vcam_error = "no frame yet"
             return
-        # Native size first; OBS driver caps at 1920x1080 (quirk: needs non-zero size).
-        img = self._pixmap.toImage().convertToFormat(QImage.Format_BGR888)
+        img = self._pixmap.toImage()
         w, h = img.width(), img.height()
         if w == 0 or h == 0:
             self._vcam_error = "empty frame"
@@ -629,6 +940,9 @@ class VideoWindow(QMainWindow):
         if h > 1080:
             w = int(w * 1080 / h)
             h = 1080
+        # Ensure even dimensions for OBS Virtual Camera / YUV420 drivers
+        w = max(2, w - (w % 2))
+        h = max(2, h - (h % 2))
         try:
             self._vcam = pyvirtualcam.Camera(width=w, height=h, fps=30)
             self._vcam_error = None
@@ -654,42 +968,132 @@ class VideoWindow(QMainWindow):
             if not log_path.exists():
                 log_path.parent.mkdir(parents=True, exist_ok=True)
                 log_path.touch()
-            os.startfile(str(log_path))  # noqa: S606 (Windows only)
+            os.startfile(str(log_path))
         except Exception:
             LOG.exception("could not open log file")
 
     # ---------- menu / controls ----------
     def contextMenuEvent(self, ev):
         menu = QMenu(self)
+
         act_top = menu.addAction("Always on top")
         act_top.setCheckable(True)
         act_top.setChecked(bool(self.windowFlags() & Qt.WindowStaysOnTopHint))
         act_top.triggered.connect(self._toggle_top)
+
         act_mir = menu.addAction("Mirror")
         act_mir.setCheckable(True)
         act_mir.setChecked(self.mirrored)
         act_mir.triggered.connect(self._toggle_mirror)
+
         act_fv = menu.addAction("Flip vertical")
         act_fv.setCheckable(True)
         act_fv.setChecked(self.flip_v)
         act_fv.triggered.connect(self._toggle_flip_v)
+
+        act_sharp = menu.addAction("Extra sharpen (PC filter)")
+        act_sharp.setCheckable(True)
+        act_sharp.setChecked(self.reader.sharpen_enabled)
+        act_sharp.setEnabled(NUMPY_AVAILABLE)
+        act_sharp.triggered.connect(self._toggle_sharpen)
+
+        rot_menu = menu.addMenu("Rotation")
+        rot_grp = QActionGroup(rot_menu)
+        for label, val in [("Auto (from phone)", None), ("0 deg", 0), ("90 deg", 90),
+                           ("180 deg", 180), ("270 deg", 270)]:
+            a = rot_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.reader.manual_rot == val)
+            a.triggered.connect(lambda _=False, v=val: self._set_rotation(v))
+            rot_grp.addAction(a)
+
         act_fs = menu.addAction("Fullscreen")
         act_fs.setCheckable(True)
         act_fs.setChecked(self.isFullScreen())
         act_fs.triggered.connect(self._toggle_fullscreen)
+
+        # Remote Phone Controls (over USB or Wi-Fi!)
+        phone_menu = menu.addMenu("Phone Camera & Quality")
+        cur_facing = self._phone_meta.get("facing", 0)
+        act_sw = phone_menu.addAction(
+            "Switch to Back camera" if cur_facing == 1 else "Switch to Front camera")
+        act_sw.triggered.connect(lambda: self.reader.send_command(
+            f"facing={0 if cur_facing == 1 else 1}"))
+
+        res_menu = phone_menu.addMenu("Resolution")
+        cur_sz = self._phone_meta.get("sizeIndex", 2)
+        for idx, lbl in SIZE_LABELS:
+            a = res_menu.addAction(lbl)
+            a.setCheckable(True)
+            a.setChecked(cur_sz == idx)
+            a.triggered.connect(lambda _=False, i=idx: self.reader.send_command(f"size={i}"))
+
+        codec_menu = phone_menu.addMenu("Codec")
+        cur_codec = self._phone_meta.get("codec", self._codec_id)
+        for cid, clbl in [(CODEC_H264, "H.264 (Sharp + Wireless)"),
+                          (CODEC_HEVC, "HEVC H.265 (Best 4K/Wi-Fi)"),
+                          (CODEC_JPEG, "JPEG (Legacy)")]:
+            a = codec_menu.addAction(clbl)
+            a.setCheckable(True)
+            a.setChecked(cur_codec == cid)
+            if cid != CODEC_JPEG and not AV_AVAILABLE:
+                a.setEnabled(False)
+            a.triggered.connect(lambda _=False, c=cid: self.reader.send_command(f"codec={c}"))
+
+        qual_menu = phone_menu.addMenu("Quality Preset")
+        cur_q = self._phone_meta.get("quality", 1)
+        for qid, qlbl in [(0, "Standard"), (1, "High (Sharp)"), (2, "Ultra (Studio)")]:
+            a = qual_menu.addAction(qlbl)
+            a.setCheckable(True)
+            a.setChecked(cur_q == qid)
+            a.triggered.connect(lambda _=False, q=qid: self.reader.send_command(f"quality={q}"))
+
+        fps_menu = phone_menu.addMenu("Frame Rate")
+        cur_fps = self._phone_meta.get("fps", 30)
+        for fval in (30, 60):
+            a = fps_menu.addAction(f"{fval} fps")
+            a.setCheckable(True)
+            a.setChecked((fval == 60 and cur_fps >= 55) or (fval == 30 and cur_fps < 55))
+            a.triggered.connect(lambda _=False, f=fval: self.reader.send_command(f"fps={f}"))
+
+        phone_menu.addSeparator()
+        phone_menu.addAction("Focus & Lock now", lambda: self.reader.send_command("af=trigger"))
+        phone_menu.addAction("Continuous Auto Focus", lambda: self.reader.send_command("af=auto"))
+        if self._phone_meta.get("hasTorch", False):
+            torch_on = bool(self._phone_meta.get("torch", False))
+            phone_menu.addAction("Turn Torch OFF" if torch_on else "Turn Torch ON",
+                                 lambda: self.reader.send_command(f"torch={0 if torch_on else 1}"))
+
+        # Wireless helpers
+        wifi_menu = menu.addMenu("Wireless (Wi-Fi)")
+        ips = get_local_ipv4_addresses()
+        ip_text = f"{ips[0]}:{PORT}" if ips else f"Port {PORT}"
+        wifi_menu.addAction(f"Copy PC Wi-Fi address ({ip_text})",
+                            lambda: QApplication.clipboard().setText(ips[0] if ips else ""))
+        wifi_menu.addAction("Connect ADB over Wi-Fi (IP:Port)...", self._prompt_adb_wifi)
+
         menu.addSeparator()
         if VIRTUAL_CAM_AVAILABLE:
-            act_vc = menu.addAction("Virtual camera (Meet/Zoom …)")
+            act_vc = menu.addAction("Virtual camera (Meet/Zoom ...)")
             act_vc.setCheckable(True)
             act_vc.setChecked(self._vcam is not None)
             act_vc.triggered.connect(self._toggle_vcam)
         elif self._vcam_error:
             act_vc = menu.addAction(f"Virtual camera unavailable ({self._vcam_error})")
             act_vc.setEnabled(False)
+
         menu.addSeparator()
         menu.addAction("Open log file", self._open_log)
         menu.addAction("Close", self.close)
         menu.exec(ev.globalPos())
+
+    def _prompt_adb_wifi(self):
+        addr, ok = QInputDialog.getText(
+            self, "Connect ADB over Wi-Fi",
+            "Enter phone IP:Port (e.g. 192.168.1.24:5555):")
+        if ok and addr.strip():
+            res = self.adb_thread.connect_wifi_adb(addr.strip())
+            LOG.info("adb connect %s -> %s", addr.strip(), res)
 
     def _toggle_top(self):
         on = not (self.windowFlags() & Qt.WindowStaysOnTopHint)
@@ -703,6 +1107,12 @@ class VideoWindow(QMainWindow):
     def _toggle_flip_v(self):
         self.flip_v = not self.flip_v
         self.update()
+
+    def _toggle_sharpen(self):
+        self.reader.sharpen_enabled = not self.reader.sharpen_enabled
+
+    def _set_rotation(self, val):
+        self.reader.manual_rot = val
 
     def _toggle_vcam(self):
         if self._vcam is not None:
@@ -723,10 +1133,9 @@ class VideoWindow(QMainWindow):
             self._toggle_fullscreen()
 
     # ---------- drag & resize (frameless: manual hit-test on edges) ----------
-    M = 6  # resizable border width in px
+    M = 6
 
     def _hit(self, pos):
-        """Return which edges the point is near, e.g. 'L,T,' or '' for the middle."""
         m = self.M
         parts = ""
         if pos.x() <= m: parts += "L,"
@@ -755,7 +1164,6 @@ class VideoWindow(QMainWindow):
             self._drag_offset = ev.globalPosition().toPoint()
             self._resize_from = self.frameGeometry()
         else:
-            # Manual move: the reliable way for frameless windows.
             self._move_offset = ev.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, ev):
@@ -787,13 +1195,16 @@ class VideoWindow(QMainWindow):
         self._stop_vcam()
         self.adb_thread.stop()
         self.adb_thread.wait(3000)
+        self.discovery.stop()
         self.reader.stop()
         super().closeEvent(ev)
 
 
 def main():
     setup_logging()
-    LOG.info("USBCam %s starting on Python %s", APP_VERSION, sys.version.replace("\n", " "))
+    LOG.info("USBCam %s starting on Python %s (AV=%s, numpy=%s, vcam=%s)",
+             APP_VERSION, sys.version.replace("\n", " "),
+             AV_AVAILABLE, NUMPY_AVAILABLE, VIRTUAL_CAM_AVAILABLE)
     app = QApplication(sys.argv)
     win = VideoWindow()
     win.resize(1280, 720)

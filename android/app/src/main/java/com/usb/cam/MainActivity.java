@@ -2,174 +2,160 @@ package com.usb.cam;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputType;
 import android.text.TextUtils;
-import android.text.method.LinkMovementMethod;
-import android.text.util.Linkify;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.List;
+import java.util.Locale;
 
 /**
- * Control screen on the phone: pick camera + size, start/stop the streaming service.
- * The app auto-starts streaming when opened. It also accepts extras, which lets you
- * control it remotely:
+ * Control screen on the phone: USB + Wi-Fi connection, video codec/clarity settings,
+ * and live ISP controls (exposure, zoom, focus lock, torch, stabilization).
+ *
+ * Also supports remote adb launch extras:
  *   adb shell am start -n com.usb.cam/.MainActivity --ei facing 1 --ei size_index 2
- * (facing: 0=back 1=front; autostart=false to open without starting)
  */
 public class MainActivity extends Activity {
 
     private static final String TAG = "USBCam";
-    private static final String GITHUB_OWNER = "studiospike";
-    private static final String GITHUB_REPO = "USBCam";
-    /** Direct download of the latest release APK (permanent GitHub redirect). */
-    private static final String LATEST_APK_URL =
-            "https://github.com/" + GITHUB_OWNER + "/" + GITHUB_REPO
-                    + "/releases/latest/download/usbcam.apk";
-    private static final String RELEASES_API =
-            "https://api.github.com/repos/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases/latest";
+    private static final String PREFS = "usbcam_prefs";
+
+    private static final int[] CODEC_VALUES = {
+            StreamConfig.CODEC_H264,
+            StreamConfig.CODEC_HEVC,
+            StreamConfig.CODEC_JPEG
+    };
+    private static final String[] CODEC_LABELS = {
+            "H.264 (Sharp + Wireless)",
+            "HEVC H.265 (Best 4K / Wi-Fi)",
+            "JPEG (Legacy)"
+    };
+    private static final String[] QUALITY_LABELS = {
+            "Standard (Low bandwidth)",
+            "High (Sharp - Recommended)",
+            "Ultra (Studio bitrate)"
+    };
+    private static final int[] FPS_VALUES = {30, 60};
+    private static final String[] FPS_LABELS = {"30 fps", "60 fps (if supported)"};
+    private static final String[] CONN_LABELS = {
+            "Auto (USB first, then Wi-Fi)",
+            "USB only (adb reverse)",
+            "Wi-Fi only (LAN)"
+    };
+    private static final String[] ORIENT_LABELS = {
+            "Auto orientation",
+            "Lock Landscape (16:9)",
+            "Lock Portrait (9:16)",
+            "Raw sensor (0 deg)"
+    };
+
+    private SharedPreferences prefs;
+    private WifiDiscovery discovery;
+
+    // UI widgets
+    private TextView statusTitle;
+    private TextView statusDetail;
+    private TextView phoneIpText;
+    private Button toggleButton;
+    private Button switchCamButton;
+    private CheckBox frontCheck;
+
+    private Spinner connSpinner;
+    private EditText wifiIpInput;
+    private LinearLayout discoveredContainer;
+    private TextView discoveredHint;
 
     private Spinner sizeSpinner;
-    private CheckBox frontCheck;
-    private Button toggleButton;
-    private TextView statusText;
-    private final AtomicBoolean updateCheckRunning = new AtomicBoolean(false);
-    /** Last settings actually sent to the service; guards the initial spinner fire. */
-    private int lastAppliedFacing = StreamConfig.FACING_BACK;
-    private int lastAppliedSizeIdx = StreamConfig.DEFAULT_SIZE_INDEX;
+    private Spinner codecSpinner;
+    private Spinner qualitySpinner;
+    private Spinner fpsSpinner;
+    private Spinner orientSpinner;
+    private CheckBox stabCheck;
+    private CheckBox crispCheck;
+
+    private TextView evLabel;
+    private SeekBar evSeek;
+    private TextView zoomLabel;
+    private SeekBar zoomSeek;
+    private Button focusButton;
+    private Button torchButton;
+
+    private int evMin = -12;
+    private int evMax = 12;
+    private float maxZoom = 4.0f;
+    private boolean suppressUiCallbacks = false;
+
+    private final JpegStreamService.StatusListener serviceStatusListener = status ->
+            runOnUiThread(() -> applyServiceStatus(status));
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
-        root.setPadding(48, 48, 48, 48);
-
-        statusText = new TextView(this);
-        statusText.setGravity(Gravity.CENTER);
-        statusText.setTextSize(16);
-        root.addView(statusText);
-
-        Button switchCam = new Button(this);
-        switchCam.setText("🔄 Switch camera (front / back)");
-        switchCam.setOnClickListener(v -> frontCheck.toggle()); // listener applies instantly
-        root.addView(switchCam, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
-
-        frontCheck = new CheckBox(this);
-        frontCheck.setText("Use front camera");
-        frontCheck.setPadding(0, 32, 0, 0);
-        // Instant camera switch while streaming (ignore the initial programmatic set).
-        frontCheck.setOnCheckedChangeListener((b, checked) -> {
-            int want = checked ? StreamConfig.FACING_FRONT : StreamConfig.FACING_BACK;
-            if (JpegStreamService.isServiceRunning() && want != lastAppliedFacing) {
-                startWithCurrentSettings();
-            } else {
-                updateStatus();
-            }
-        });
-        root.addView(frontCheck);
-
-        String[] labels = new String[StreamConfig.SIZES.length];
-        for (int i = 0; i < labels.length; i++)
-            labels[i] = StreamConfig.SIZES[i][0] + " x " + StreamConfig.SIZES[i][1];
-        sizeSpinner = new Spinner(this);
-        sizeSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_dropdown_item, labels));
-        sizeSpinner.setSelection(StreamConfig.DEFAULT_SIZE_INDEX);
-        // Instant quality switch: applying the selection reconfigures the running
-        // service in place — no stop/start needed.
-        sizeSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(android.widget.AdapterView<?> parent,
-                                                 android.view.View view, int pos, long id) {
-                // Fires once at layout time; only react to real user changes.
-                if (JpegStreamService.isServiceRunning() && pos != lastAppliedSizeIdx) {
-                    startWithCurrentSettings();
-                }
-            }
-            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
-        });
-        root.addView(sizeSpinner);
-
-        toggleButton = new Button(this);
-        toggleButton.setText(JpegStreamService.isServiceRunning() ? "Stop streaming" : "Start streaming");
-        toggleButton.setOnClickListener(v -> toggle());
-        root.addView(toggleButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
-
-        TextView help = new TextView(this);
-        help.setText("1. Connect phone by USB (file transfer mode ok)\n"
-                + "2. Run the PC app; it sets up adb itself\n"
-                + "3. Opening the app starts streaming");
-        help.setPadding(0, 48, 0, 0);
-        root.addView(help);
-
-        // Footer: developer contact (kept in English, tappable links).
-        TextView contactEmail = new TextView(this);
-        contactEmail.setText("Developer: workspikestudio@gmail.com");
-        contactEmail.setTextSize(13);
-        contactEmail.setTextColor(0xFF8A8A8A);
-        contactEmail.setGravity(Gravity.CENTER);
-        contactEmail.setPadding(0, 40, 0, 0);
-        Linkify.addLinks(contactEmail, Linkify.EMAIL_ADDRESSES);
-        contactEmail.setMovementMethod(LinkMovementMethod.getInstance());
-        root.addView(contactEmail);
-
-        TextView contactTg = new TextView(this);
-        contactTg.setText("Telegram: @spike_c");
-        contactTg.setTextSize(13);
-        contactTg.setTextColor(0xFF8A8A8A);
-        contactTg.setGravity(Gravity.CENTER);
-        contactTg.setPadding(0, 8, 0, 0);
-        contactTg.setOnClickListener(v -> openUrl("https://t.me/spike_c"));
-        root.addView(contactTg);
-
-        setContentView(root);
+        buildUi();
+        loadPrefsIntoUi();
 
         boolean explicitSettings = applyIntent(getIntent());
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA,
-                    Manifest.permission.POST_NOTIFICATIONS}, 1);
-        } else if (explicitSettings) {
-            // Remote command: start or reconfigure the running service in place.
-            startWithCurrentSettings();
-        } else if (getIntent() == null || getIntent().getBooleanExtra("autostart", true)) {
-            if (!JpegStreamService.isServiceRunning()) startWithCurrentSettings();
-        }
+        discovery = new WifiDiscovery();
+        discovery.setListener(peers -> runOnUiThread(() -> renderDiscoveredPeers(peers)));
 
-        checkForUpdate();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{
+                    Manifest.permission.CAMERA,
+                    Manifest.permission.POST_NOTIFICATIONS
+            }, 1);
+        } else if (explicitSettings) {
+            startOrUpdateService(true);
+        } else if (getIntent() == null || getIntent().getBooleanExtra("autostart", true)) {
+            if (!JpegStreamService.isServiceRunning()) {
+                startOrUpdateService(true);
+            }
+        }
     }
 
-    /** Applies camera/size extras from an intent; true if explicit settings were given. */
-    private boolean applyIntent(Intent in) {
-        if (in == null) return false;
-        int facing = in.getIntExtra("facing", -1);
-        int sizeIdx = in.getIntExtra("size_index", -1);
-        if (facing == StreamConfig.FACING_FRONT) frontCheck.setChecked(true);
-        else if (facing == StreamConfig.FACING_BACK) frontCheck.setChecked(false);
-        if (sizeIdx >= 0) sizeSpinner.setSelection(
-                Math.min(sizeIdx, StreamConfig.SIZES.length - 1));
-        return in.hasExtra("facing") || in.hasExtra("size_index");
+    @Override
+    protected void onResume() {
+        super.onResume();
+        JpegStreamService.setStatusListener(serviceStatusListener);
+        if (discovery != null) {
+            discovery.start();
+            discovery.triggerProbeNow();
+        }
+        String ip = WifiDiscovery.getLocalIpAddress(this);
+        phoneIpText.setText(ip != null ? ("Phone Wi-Fi IP: " + ip) : "Phone Wi-Fi: not connected");
+        JpegStreamService.StreamStatus st = JpegStreamService.getLatestStatus();
+        if (st != null) applyServiceStatus(st);
+        else updateStoppedStatus();
+    }
+
+    @Override
+    protected void onPause() {
+        JpegStreamService.setStatusListener(null);
+        if (discovery != null) discovery.stop();
+        super.onPause();
     }
 
     @Override
@@ -177,166 +163,574 @@ public class MainActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         if (applyIntent(intent)
-                && checkSelfPermission(Manifest.permission.CAMERA)
-                        == PackageManager.PERMISSION_GRANTED) {
-            startWithCurrentSettings();
+                && checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            startOrUpdateService(true);
         }
     }
 
-    /** Starts the service with the UI's current camera + size selection. */
-    private void startWithCurrentSettings() {
-        lastAppliedFacing = frontCheck.isChecked()
-                ? StreamConfig.FACING_FRONT : StreamConfig.FACING_BACK;
-        lastAppliedSizeIdx = sizeSpinner.getSelectedItemPosition();
+    // ---------- UI construction ----------
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF101318);
+        scroll.setFillViewport(true);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(16), dp(16), dp(24));
+        scroll.addView(root);
+
+        // Status card
+        LinearLayout statusCard = makeCard(0xFF181E27);
+        statusTitle = new TextView(this);
+        statusTitle.setTextColor(0xFFFFFFFF);
+        statusTitle.setTextSize(17);
+        statusTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        statusCard.addView(statusTitle);
+
+        statusDetail = new TextView(this);
+        statusDetail.setTextColor(0xFFA8B3C4);
+        statusDetail.setTextSize(13);
+        statusDetail.setPadding(0, dp(4), 0, 0);
+        statusCard.addView(statusDetail);
+
+        phoneIpText = new TextView(this);
+        phoneIpText.setTextColor(0xFF7FA6D6);
+        phoneIpText.setTextSize(12);
+        phoneIpText.setPadding(0, dp(6), 0, 0);
+        statusCard.addView(phoneIpText);
+        root.addView(statusCard, cardLp());
+
+        // Primary action row
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        toggleButton = makeActionButton("Start streaming", 0xFF2563EB);
+        toggleButton.setOnClickListener(v -> toggleStreaming());
+        LinearLayout.LayoutParams lpLeft = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lpLeft.rightMargin = dp(8);
+        actionRow.addView(toggleButton, lpLeft);
+
+        switchCamButton = makeActionButton("Switch camera", 0xFF2B3442);
+        switchCamButton.setOnClickListener(v -> {
+            frontCheck.toggle();
+        });
+        LinearLayout.LayoutParams lpRight = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        actionRow.addView(switchCamButton, lpRight);
+        root.addView(actionRow, cardLp());
+
+        // Wireless & USB connection card
+        LinearLayout netCard = makeCard(0xFF181E27);
+        netCard.addView(makeSectionTitle("Connection (USB & Wireless)"));
+
+        netCard.addView(makeFieldLabel("Transport mode"));
+        connSpinner = makeSpinner(CONN_LABELS);
+        connSpinner.setOnItemSelectedListener(onSelect(() -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        }));
+        netCard.addView(connSpinner);
+
+        netCard.addView(makeFieldLabel("PC Wi-Fi IP Address"));
+        LinearLayout ipRow = new LinearLayout(this);
+        ipRow.setOrientation(LinearLayout.HORIZONTAL);
+        wifiIpInput = new EditText(this);
+        wifiIpInput.setHint("e.g. 192.168.1.15");
+        wifiIpInput.setHintTextColor(0xFF6B7788);
+        wifiIpInput.setTextColor(0xFFFFFFFF);
+        wifiIpInput.setBackgroundColor(0xFF232B38);
+        wifiIpInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        wifiIpInput.setSingleLine(true);
+        wifiIpInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        LinearLayout.LayoutParams ipLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ipLp.rightMargin = dp(8);
+        ipRow.addView(wifiIpInput, ipLp);
+
+        Button applyIpBtn = makeActionButton("Apply", 0xFF1F7A5A);
+        applyIpBtn.setOnClickListener(v -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) {
+                startOrUpdateService(false);
+            } else {
+                startOrUpdateService(true);
+            }
+            Toast.makeText(this, "Target IP saved", Toast.LENGTH_SHORT).show();
+        });
+        ipRow.addView(applyIpBtn);
+        netCard.addView(ipRow);
+
+        discoveredHint = new TextView(this);
+        discoveredHint.setText("Scanning LAN for USBCam PC...");
+        discoveredHint.setTextColor(0xFF8C98AA);
+        discoveredHint.setTextSize(12);
+        discoveredHint.setPadding(0, dp(10), 0, dp(4));
+        netCard.addView(discoveredHint);
+
+        discoveredContainer = new LinearLayout(this);
+        discoveredContainer.setOrientation(LinearLayout.VERTICAL);
+        netCard.addView(discoveredContainer);
+        root.addView(netCard, cardLp());
+
+        // Video Clarity & Codec card
+        LinearLayout videoCard = makeCard(0xFF181E27);
+        videoCard.addView(makeSectionTitle("Video Quality & Clarity"));
+
+        frontCheck = new CheckBox(this);
+        frontCheck.setText("Use front camera");
+        frontCheck.setTextColor(0xFFE5EAF2);
+        frontCheck.setOnCheckedChangeListener((b, checked) -> {
+            if (suppressUiCallbacks) return;
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        });
+        videoCard.addView(frontCheck);
+
+        videoCard.addView(makeFieldLabel("Resolution"));
+        sizeSpinner = makeSpinner(StreamConfig.SIZE_LABELS);
+        sizeSpinner.setOnItemSelectedListener(onSelect(() -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        }));
+        videoCard.addView(sizeSpinner);
+
+        videoCard.addView(makeFieldLabel("Codec"));
+        codecSpinner = makeSpinner(CODEC_LABELS);
+        codecSpinner.setOnItemSelectedListener(onSelect(() -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        }));
+        videoCard.addView(codecSpinner);
+
+        videoCard.addView(makeFieldLabel("Bitrate / Sharpness Preset"));
+        qualitySpinner = makeSpinner(QUALITY_LABELS);
+        qualitySpinner.setOnItemSelectedListener(onSelect(() -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        }));
+        videoCard.addView(qualitySpinner);
+
+        videoCard.addView(makeFieldLabel("Frame Rate"));
+        fpsSpinner = makeSpinner(FPS_LABELS);
+        fpsSpinner.setOnItemSelectedListener(onSelect(() -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        }));
+        videoCard.addView(fpsSpinner);
+
+        videoCard.addView(makeFieldLabel("Orientation"));
+        orientSpinner = makeSpinner(ORIENT_LABELS);
+        orientSpinner.setOnItemSelectedListener(onSelect(() -> {
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        }));
+        videoCard.addView(orientSpinner);
+
+        stabCheck = new CheckBox(this);
+        stabCheck.setText("Video stabilization (OIS / EIS)");
+        stabCheck.setTextColor(0xFFE5EAF2);
+        stabCheck.setOnCheckedChangeListener((b, c) -> {
+            if (suppressUiCallbacks) return;
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        });
+        videoCard.addView(stabCheck);
+
+        crispCheck = new CheckBox(this);
+        crispCheck.setText("Crisp edge enhancement");
+        crispCheck.setTextColor(0xFFE5EAF2);
+        crispCheck.setOnCheckedChangeListener((b, c) -> {
+            if (suppressUiCallbacks) return;
+            savePrefs();
+            if (JpegStreamService.isServiceRunning()) startOrUpdateService(false);
+        });
+        videoCard.addView(crispCheck);
+
+        root.addView(videoCard, cardLp());
+
+        // Live ISP controls card
+        LinearLayout ispCard = makeCard(0xFF181E27);
+        ispCard.addView(makeSectionTitle("Live Camera Controls"));
+
+        evLabel = makeFieldLabel("Exposure (EV): 0");
+        ispCard.addView(evLabel);
+        evSeek = new SeekBar(this);
+        evSeek.setMax(24);
+        evSeek.setProgress(12);
+        evSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int prog, boolean fromUser) {
+                int ev = evMin + prog;
+                evLabel.setText("Exposure (EV): " + (ev > 0 ? ("+" + ev) : String.valueOf(ev)));
+                if (fromUser && JpegStreamService.isServiceRunning()) {
+                    sendLiveExtra(JpegStreamService.EXTRA_EV, ev);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        ispCard.addView(evSeek);
+
+        zoomLabel = makeFieldLabel("Zoom: 1.0x");
+        ispCard.addView(zoomLabel);
+        zoomSeek = new SeekBar(this);
+        zoomSeek.setMax(30); // 1.0x .. 4.0x in 0.1 steps
+        zoomSeek.setProgress(0);
+        zoomSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int prog, boolean fromUser) {
+                float z = 1.0f + prog * 0.1f;
+                zoomLabel.setText(String.format(Locale.US, "Zoom: %.1fx", z));
+                if (fromUser && JpegStreamService.isServiceRunning()) {
+                    Intent i = new Intent(MainActivity.this, JpegStreamService.class);
+                    i.putExtra(JpegStreamService.EXTRA_ZOOM, z);
+                    startServiceCompat(i);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        ispCard.addView(zoomSeek);
+
+        LinearLayout ispBtnRow = new LinearLayout(this);
+        ispBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        ispBtnRow.setPadding(0, dp(10), 0, 0);
+
+        focusButton = makeActionButton("Focus & Lock", 0xFF2B3442);
+        focusButton.setOnClickListener(v -> {
+            if (!JpegStreamService.isServiceRunning()) return;
+            JpegStreamService.StreamStatus st = JpegStreamService.getLatestStatus();
+            Intent i = new Intent(this, JpegStreamService.class);
+            if (st != null && st.focusLocked) {
+                i.putExtra(JpegStreamService.EXTRA_FOCUS_LOCK, false);
+            } else {
+                i.putExtra(JpegStreamService.EXTRA_TRIGGER_AF, true);
+            }
+            startServiceCompat(i);
+        });
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        fLp.rightMargin = dp(8);
+        ispBtnRow.addView(focusButton, fLp);
+
+        torchButton = makeActionButton("Torch: OFF", 0xFF2B3442);
+        torchButton.setOnClickListener(v -> {
+            if (!JpegStreamService.isServiceRunning()) return;
+            JpegStreamService.StreamStatus st = JpegStreamService.getLatestStatus();
+            boolean nextTorch = st == null || !st.torch;
+            Intent i = new Intent(this, JpegStreamService.class);
+            i.putExtra(JpegStreamService.EXTRA_TORCH, nextTorch);
+            startServiceCompat(i);
+        });
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ispBtnRow.addView(torchButton, tLp);
+        ispCard.addView(ispBtnRow);
+        root.addView(ispCard, cardLp());
+
+        TextView help = new TextView(this);
+        help.setText("USB: Connect cable + USB debugging, then run USBCam on PC.\n"
+                + "Wi-Fi: Connect PC & phone to same Wi-Fi, run USBCam on PC, tap the discovered PC above.");
+        help.setTextColor(0xFF8C98AA);
+        help.setTextSize(12);
+        help.setPadding(dp(4), dp(4), dp(4), dp(8));
+        root.addView(help);
+
+        setContentView(scroll);
+    }
+
+    private LinearLayout makeCard(int bgColor) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(12));
+        card.setBackground(bg);
+        return card;
+    }
+
+    private LinearLayout.LayoutParams cardLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        return lp;
+    }
+
+    private TextView makeSectionTitle(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFFFFFFFF);
+        tv.setTextSize(15);
+        tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        tv.setPadding(0, 0, 0, dp(6));
+        return tv;
+    }
+
+    private TextView makeFieldLabel(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFFA8B3C4);
+        tv.setTextSize(12);
+        tv.setPadding(0, dp(8), 0, dp(2));
+        return tv;
+    }
+
+    private Spinner makeSpinner(String[] items) {
+        Spinner s = new Spinner(this);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, items) {
+            @Override
+            public View getView(int pos, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(pos, convertView, parent);
+                tv.setTextColor(0xFFFFFFFF);
+                tv.setTextSize(14);
+                tv.setPadding(dp(8), dp(8), dp(8), dp(8));
+                return tv;
+            }
+        };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        s.setAdapter(adapter);
+        s.setBackgroundColor(0xFF232B38);
+        return s;
+    }
+
+    private Button makeActionButton(String text, int color) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(0xFFFFFFFF);
+        b.setAllCaps(false);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(8));
+        b.setBackground(bg);
+        b.setPadding(dp(12), dp(10), dp(12), dp(10));
+        return b;
+    }
+
+    private AdapterView.OnItemSelectedListener onSelect(Runnable action) {
+        return new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (!suppressUiCallbacks) action.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+        };
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    // ---------- state & prefs ----------
+
+    private void loadPrefsIntoUi() {
+        suppressUiCallbacks = true;
+        try {
+            frontCheck.setChecked(prefs.getInt("facing", StreamConfig.FACING_BACK) == StreamConfig.FACING_FRONT);
+            sizeSpinner.setSelection(clampIdx(prefs.getInt("size_index", StreamConfig.DEFAULT_SIZE_INDEX),
+                    StreamConfig.SIZES.length));
+            codecSpinner.setSelection(codecToIdx(prefs.getInt("codec", StreamConfig.DEFAULT_CODEC)));
+            qualitySpinner.setSelection(clampIdx(prefs.getInt("quality", StreamConfig.DEFAULT_QUALITY),
+                    QUALITY_LABELS.length));
+            fpsSpinner.setSelection(prefs.getInt("fps", 30) >= 55 ? 1 : 0);
+            connSpinner.setSelection(clampIdx(prefs.getInt("conn_mode", StreamConfig.DEFAULT_CONN_MODE),
+                    CONN_LABELS.length));
+            orientSpinner.setSelection(clampIdx(prefs.getInt("orient", StreamConfig.DEFAULT_ORIENT),
+                    ORIENT_LABELS.length));
+            stabCheck.setChecked(prefs.getBoolean("stab", true));
+            crispCheck.setChecked(prefs.getInt("sharp", StreamConfig.DEFAULT_SHARP) == StreamConfig.SHARP_CRISP);
+            wifiIpInput.setText(prefs.getString("wifi_host", ""));
+        } finally {
+            suppressUiCallbacks = false;
+        }
+    }
+
+    private void savePrefs() {
+        prefs.edit()
+                .putInt("facing", frontCheck.isChecked() ? StreamConfig.FACING_FRONT : StreamConfig.FACING_BACK)
+                .putInt("size_index", sizeSpinner.getSelectedItemPosition())
+                .putInt("codec", CODEC_VALUES[codecSpinner.getSelectedItemPosition()])
+                .putInt("quality", qualitySpinner.getSelectedItemPosition())
+                .putInt("fps", FPS_VALUES[fpsSpinner.getSelectedItemPosition()])
+                .putInt("conn_mode", connSpinner.getSelectedItemPosition())
+                .putInt("orient", orientSpinner.getSelectedItemPosition())
+                .putBoolean("stab", stabCheck.isChecked())
+                .putInt("sharp", crispCheck.isChecked() ? StreamConfig.SHARP_CRISP : StreamConfig.SHARP_NATURAL)
+                .putString("wifi_host", wifiIpInput.getText().toString().trim())
+                .apply();
+    }
+
+    private static int clampIdx(int i, int len) {
+        return Math.max(0, Math.min(len - 1, i));
+    }
+
+    private static int codecToIdx(int codec) {
+        for (int i = 0; i < CODEC_VALUES.length; i++) {
+            if (CODEC_VALUES[i] == codec) return i;
+        }
+        return 0;
+    }
+
+    private boolean applyIntent(Intent in) {
+        if (in == null) return false;
+        suppressUiCallbacks = true;
+        try {
+            int facing = in.getIntExtra("facing", -1);
+            int sizeIdx = in.getIntExtra("size_index", -1);
+            if (facing == StreamConfig.FACING_FRONT) frontCheck.setChecked(true);
+            else if (facing == StreamConfig.FACING_BACK) frontCheck.setChecked(false);
+            if (sizeIdx >= 0) sizeSpinner.setSelection(clampIdx(sizeIdx, StreamConfig.SIZES.length));
+        } finally {
+            suppressUiCallbacks = false;
+        }
+        savePrefs();
+        return in.hasExtra("facing") || in.hasExtra("size_index");
+    }
+
+    // ---------- service control ----------
+
+    private void startOrUpdateService(boolean firstStart) {
+        savePrefs();
         Intent i = new Intent(this, JpegStreamService.class);
         i.putExtra(JpegStreamService.EXTRA_FACING,
                 frontCheck.isChecked() ? StreamConfig.FACING_FRONT : StreamConfig.FACING_BACK);
         i.putExtra(JpegStreamService.EXTRA_SIZE_INDEX, sizeSpinner.getSelectedItemPosition());
+        i.putExtra(JpegStreamService.EXTRA_CODEC, CODEC_VALUES[codecSpinner.getSelectedItemPosition()]);
+        i.putExtra(JpegStreamService.EXTRA_QUALITY, qualitySpinner.getSelectedItemPosition());
+        i.putExtra(JpegStreamService.EXTRA_FPS, FPS_VALUES[fpsSpinner.getSelectedItemPosition()]);
+        i.putExtra(JpegStreamService.EXTRA_CONN_MODE, connSpinner.getSelectedItemPosition());
+        i.putExtra(JpegStreamService.EXTRA_WIFI_HOST, wifiIpInput.getText().toString().trim());
+        i.putExtra(JpegStreamService.EXTRA_WIFI_PORT, StreamConfig.PORT);
+        i.putExtra(JpegStreamService.EXTRA_ORIENT, orientSpinner.getSelectedItemPosition());
+        i.putExtra(JpegStreamService.EXTRA_STABILIZATION, stabCheck.isChecked());
+        i.putExtra(JpegStreamService.EXTRA_SHARPNESS,
+                crispCheck.isChecked() ? StreamConfig.SHARP_CRISP : StreamConfig.SHARP_NATURAL);
+        i.putExtra(JpegStreamService.EXTRA_FIRST_START, firstStart);
+        startServiceCompat(i);
+    }
+
+    private void sendLiveExtra(String key, int val) {
+        Intent i = new Intent(this, JpegStreamService.class);
+        i.putExtra(key, val);
+        startServiceCompat(i);
+    }
+
+    private void startServiceCompat(Intent i) {
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(i);
         } else {
             startService(i);
         }
-        toggleButton.postDelayed(this::updateStatus, 400);
     }
 
     private void stopStreaming() {
         Intent stop = new Intent(this, JpegStreamService.class);
         stop.putExtra("stop", true);
         startService(stop);
-        toggleButton.postDelayed(this::updateStatus, 400);
+        updateStoppedStatus();
     }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
-        updateStatus();
-    }
-
-    private void updateStatus() {
-        boolean running = JpegStreamService.isServiceRunning();
-        toggleButton.setText(running ? "Stop streaming" : "Start streaming");
-        statusText.setText(running ? "Streaming…" : "Stopped");
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions,
-                                           int[] grantResults) {
-        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            if (getIntent() == null || getIntent().getBooleanExtra("autostart", true)) {
-                startWithCurrentSettings();
-            }
-        } else {
-            Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private void toggle() {
+    private void toggleStreaming() {
         if (JpegStreamService.isServiceRunning()) {
             stopStreaming();
-            Toast.makeText(this, "Stopping…", Toast.LENGTH_SHORT).show();
         } else {
             if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.CAMERA}, 2);
                 Toast.makeText(this, "Grant camera permission first", Toast.LENGTH_LONG).show();
                 return;
             }
-            startWithCurrentSettings();
+            startOrUpdateService(true);
         }
     }
 
-    private void openUrl(String url) {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)));
-        } catch (Exception e) {
-            Log.w(TAG, "no browser for " + url);
+    private void renderDiscoveredPeers(List<WifiDiscovery.PcEndpoint> peers) {
+        discoveredContainer.removeAllViews();
+        if (peers == null || peers.isEmpty()) {
+            discoveredHint.setText("No PC discovered yet on Wi-Fi (ensure PC USBCam is open on same Wi-Fi)");
+            return;
         }
-    }
-
-    // ---------- update check (silent on any failure) ----------
-
-    /**
-     * Checks GitHub for a newer release in the background. If one exists, shows a
-     * dialog with a Download button that opens the latest APK directly. Never
-     * blocks or disturbs the user: any network/parse error is silently ignored.
-     */
-    /** App version, taken from the APK manifest so it always matches
-     *  "Settings → Apps → USBCam" on the phone. */
-    private String appVersion() {
-        try {
-            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Exception e) {
-            return "?";
-        }
-    }
-
-    private void checkForUpdate() {
-        if (GITHUB_OWNER.equals("REPLACE_OWNER")) return; // repo not configured yet
-        if (!updateCheckRunning.compareAndSet(false, true)) return;
-        new Thread(() -> {
-            try {
-                HttpURLConnection c = (HttpURLConnection) new URL(RELEASES_API).openConnection();
-                c.setConnectTimeout(8000);
-                c.setReadTimeout(8000);
-                c.setRequestProperty("Accept", "application/vnd.github+json");
-                c.setRequestProperty("User-Agent", "USBCam-Android");
-                int code = c.getResponseCode();
-                if (code != 200) throw new Exception("HTTP " + code);
-                BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream()));
-                StringBuilder sb = new StringBuilder();
-                for (String line; (line = r.readLine()) != null; ) sb.append(line);
-                r.close();
-                String tag = extractJsonString(sb.toString(), "tag_name");
-                if (TextUtils.isEmpty(tag)) throw new Exception("no tag_name");
-                String latest = tag.startsWith("v") ? tag.substring(1) : tag;
-                String local = appVersion();
-                if (isNewerVersion(latest, local)) {
-                    String message = "Version " + latest + " is available.\nYou are using "
-                            + local + ".";
-                    runOnUiThread(() -> {
-                        if (isFinishing() || isDestroyed()) return;
-                        new android.app.AlertDialog.Builder(this)
-                                .setTitle("Update available")
-                                .setMessage(message)
-                                .setPositiveButton("Download",
-                                        (DialogInterface d, int w) -> openUrl(LATEST_APK_URL))
-                                .setNegativeButton("Later", null)
-                                .show();
-                    });
+        discoveredHint.setText("Discovered PC on Wi-Fi (tap to connect):");
+        String curIp = wifiIpInput.getText().toString().trim();
+        for (WifiDiscovery.PcEndpoint p : peers) {
+            boolean selected = p.ip.equals(curIp);
+            Button b = makeActionButton(
+                    (selected ? "✓ " : "Connect: ") + p.name + " (" + p.ip + ")",
+                    selected ? 0xFF1F7A5A : 0xFF2B3442);
+            b.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(6);
+            b.setOnClickListener(v -> {
+                wifiIpInput.setText(p.ip);
+                if (connSpinner.getSelectedItemPosition() == StreamConfig.CONN_USB) {
+                    suppressUiCallbacks = true;
+                    connSpinner.setSelection(StreamConfig.CONN_AUTO);
+                    suppressUiCallbacks = false;
                 }
-            } catch (Exception e) {
-                Log.d(TAG, "update check skipped: " + e);
-            } finally {
-                updateCheckRunning.set(false);
-            }
-        }, "update-check").start();
+                savePrefs();
+                startOrUpdateService(false);
+                Toast.makeText(this, "Connecting to " + p.name + " (" + p.ip + ")", Toast.LENGTH_SHORT).show();
+            });
+            discoveredContainer.addView(b, lp);
+        }
     }
 
-    /** Pulls the value of "key":"…" out of a (small) JSON body without a parser. */
-    private static String extractJsonString(String json, String key) {
-        int k = json.indexOf("\"" + key + "\"");
-        if (k < 0) return null;
-        int colon = json.indexOf(':', k + key.length() + 2);
-        int q1 = json.indexOf('"', colon + 1);
-        if (q1 < 0) return null;
-        int q2 = json.indexOf('"', q1 + 1);
-        return (colon < 0 || q2 < 0) ? null : json.substring(q1 + 1, q2);
+    private void updateStoppedStatus() {
+        toggleButton.setText("Start streaming");
+        statusTitle.setText("Stopped");
+        statusDetail.setText("Tap Start streaming to activate camera");
     }
 
-    /** True if remote looks newer than local (semver-ish: compares numeric parts). */
-    private static boolean isNewerVersion(String remote, String local) {
+    private void applyServiceStatus(JpegStreamService.StreamStatus st) {
+        if (!st.running) {
+            updateStoppedStatus();
+            return;
+        }
+        toggleButton.setText("Stop streaming");
+        if (st.connected) {
+            statusTitle.setText("Connected via " + st.transport);
+            String rate = st.bitrateMbps > 0 ? (" • " + st.bitrateMbps + " Mbps") : "";
+            statusDetail.setText(StreamConfig.codecName(st.codec) + " • "
+                    + st.actualWidth + "x" + st.actualHeight + " @ " + st.targetFps + " fps" + rate
+                    + (st.target != null ? ("\nTarget: " + st.target) : ""));
+        } else {
+            statusTitle.setText("Streaming (waiting for PC...)");
+            statusDetail.setText(StreamConfig.codecName(st.codec) + " • "
+                    + st.actualWidth + "x" + st.actualHeight + " @ " + st.targetFps + " fps");
+        }
+
+        // Sync controls quietly (handles remote changes from PC too)
+        suppressUiCallbacks = true;
         try {
-            String[] a = remote.split("[.\\-]");
-            String[] b = local.split("[.\\-]");
-            int n = Math.max(a.length, b.length);
-            for (int i = 0; i < n; i++) {
-                int x = i < a.length ? Integer.parseInt(a[i].replaceAll("[^0-9]", "")) : 0;
-                int y = i < b.length ? Integer.parseInt(b[i].replaceAll("[^0-9]", "")) : 0;
-                if (x != y) return x > y;
+            frontCheck.setChecked(st.facing == StreamConfig.FACING_FRONT);
+            sizeSpinner.setSelection(clampIdx(st.sizeIndex, StreamConfig.SIZES.length));
+            orientSpinner.setSelection(clampIdx(st.orientMode, ORIENT_LABELS.length));
+            stabCheck.setChecked(st.stabilization);
+            crispCheck.setChecked(st.sharpness == StreamConfig.SHARP_CRISP);
+
+            evMin = st.evMin;
+            evMax = st.evMax;
+            int evSpan = Math.max(1, evMax - evMin);
+            evSeek.setEnabled(evMax > evMin);
+            if (evSeek.getMax() != evSpan) evSeek.setMax(evSpan);
+            evSeek.setProgress(Math.max(0, Math.min(evSpan, st.evIndex - evMin)));
+
+            maxZoom = Math.max(1.0f, st.maxZoom);
+            int zoomSteps = Math.max(1, Math.round((maxZoom - 1.0f) * 10f));
+            zoomSeek.setEnabled(maxZoom > 1.05f);
+            if (zoomSeek.getMax() != zoomSteps) zoomSeek.setMax(zoomSteps);
+            zoomSeek.setProgress(Math.max(0, Math.min(zoomSteps, Math.round((st.zoom - 1.0f) * 10f))));
+
+            focusButton.setText(st.focusLocked ? "Focus: LOCKED (tap unlock)" : "Focus & Lock");
+            torchButton.setEnabled(st.hasTorch);
+            torchButton.setText(st.hasTorch ? (st.torch ? "Torch: ON" : "Torch: OFF") : "Torch: N/A");
+        } finally {
+            suppressUiCallbacks = false;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (getIntent() == null || getIntent().getBooleanExtra("autostart", true)) {
+                startOrUpdateService(true);
             }
-            return false;
-        } catch (Exception e) {
-            return false;
+        } else {
+            Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show();
         }
     }
 }
