@@ -29,8 +29,10 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QActionGroup, QColor, QFont, QImage, QPainter, QPixmap, QTransform
-from PySide6.QtWidgets import QApplication, QInputDialog, QMainWindow, QMenu
+from PySide6.QtGui import QActionGroup, QColor, QFont, QIcon, QImage, QPainter, QPixmap, QTransform
+from PySide6.QtWidgets import (
+    QApplication, QInputDialog, QMainWindow, QMenu, QSystemTrayIcon,
+)
 
 try:
     import numpy as np
@@ -482,6 +484,26 @@ def apply_sharpen_rgb(arr):
     out = arr.copy()
     out[1:-1, 1:-1, :3] = np.clip(sharp, 0, 255).astype(np.uint8)
     return out
+
+
+def _make_app_icon() -> QIcon:
+    """Create a crisp camera icon programmatically for the window and system tray."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(37, 99, 235))
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    p.setBrush(QColor(255, 255, 255))
+    p.drawRoundedRect(13, 20, 38, 26, 6, 6)
+    p.drawRoundedRect(24, 14, 16, 8, 3, 3)
+    p.setBrush(QColor(24, 30, 39))
+    p.drawEllipse(23, 24, 18, 18)
+    p.setBrush(QColor(96, 165, 250))
+    p.drawEllipse(27, 28, 10, 10)
+    p.end()
+    return QIcon(pm)
 
 
 class _FrameNotifier(QObject):
@@ -964,6 +986,8 @@ class VideoWindow(QMainWindow):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setMinimumSize(160, 90)
         self.setMouseTracking(True)
+        self._app_icon = _make_app_icon()
+        self.setWindowIcon(self._app_icon)
 
         self.discovery = WifiDiscoveryThread()
         self.discovery.start()
@@ -1009,9 +1033,70 @@ class VideoWindow(QMainWindow):
             self._start_vcam()
 
         self._set_status(self._with_vcam(self._status))
+        self._tray = None
+        self._tray_notified = False
+        self._setup_tray()
+
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(100)
+
+    def _setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self._app_icon, self)
+        tray.setToolTip(f"USBCam {APP_VERSION}")
+        tray_menu = QMenu(self)
+        tray_menu.aboutToShow.connect(lambda: self._populate_tray_menu(tray_menu))
+        tray.setContextMenu(tray_menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._toggle_tray_visibility()
+
+    def _toggle_tray_visibility(self):
+        if self.isVisible():
+            self.hide_to_tray()
+        else:
+            self.show_from_tray()
+
+    def hide_to_tray(self):
+        if self._tray is None:
+            self.showMinimized()
+            return
+        self.hide()
+        if not self._tray_notified:
+            self._tray_notified = True
+            vtxt = " (Virtual camera active)" if self._vcam is not None else ""
+            self._tray.showMessage(
+                "USBCam",
+                f"Minimized to system tray{vtxt}. Click tray icon to restore.",
+                QSystemTrayIcon.Information, 2500)
+
+    def show_from_tray(self):
+        if self._last_image is not None and not self._last_image.isNull():
+            self._pixmap = QPixmap.fromImage(self._last_image)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.update()
+
+    def _populate_tray_menu(self, menu):
+        menu.clear()
+        act_vis = menu.addAction("Hide to tray" if self.isVisible() else "Show window")
+        f = act_vis.font()
+        f.setBold(True)
+        act_vis.setFont(f)
+        act_vis.triggered.connect(self._toggle_tray_visibility)
+        menu.addSeparator()
+        self._add_vcam_actions(menu)
+        self._add_phone_menu(menu)
+        menu.addSeparator()
+        menu.addAction("Open log file", self._open_log)
+        menu.addAction("Quit USBCam", self.close)
 
     # ---------- status / title ----------
     def _set_status(self, msg):
@@ -1100,7 +1185,7 @@ class VideoWindow(QMainWindow):
             p.setPen(QColor(140, 140, 140))
             p.drawText(QRect(margin, h - margin - 40, w - 2 * margin, 40),
                        Qt.AlignHCenter | Qt.AlignBottom,
-                       "Right-click for menu  |  F11 fullscreen  |  Esc to exit")
+                       "Right-click for menu  |  H hide to tray  |  F11 fullscreen  |  Esc exit fullscreen")
 
     def tick(self):
         if self.reader.error:
@@ -1121,9 +1206,10 @@ class VideoWindow(QMainWindow):
         if not img.isNull():
             self._last_backing = backing
             self._last_image = img
-            self._pixmap = QPixmap.fromImage(img)
             self._last_frame_at = time.time()
             self._fps_frames += 1
+            self._send_to_vcam(img)
+
             now = time.time()
             if now - self._fps_t0 >= 1.0:
                 self._fps = self._fps_frames / (now - self._fps_t0)
@@ -1133,10 +1219,14 @@ class VideoWindow(QMainWindow):
                 w, h = (ih, iw) if (rot_deg % 360) in (90, 270) else (iw, ih)
                 cname = CODEC_NAMES.get(codec_id, "?")
                 tlabel = transport or "Connected"
-                self.setWindowTitle(
-                    f"USBCam {APP_VERSION} - {tlabel} - {cname} {w}x{h} @ {self._fps:.0f} fps")
-            self._send_to_vcam(img)
-            self.update()
+                title = f"USBCam {APP_VERSION} - {tlabel} - {cname} {w}x{h} @ {self._fps:.0f} fps"
+                self.setWindowTitle(title)
+                if self._tray is not None:
+                    self._tray.setToolTip(title)
+
+            if self.isVisible():
+                self._pixmap = QPixmap.fromImage(img)
+                self.update()
 
     # ---------- virtual camera ----------
     def _send_to_vcam(self, img):
@@ -1191,47 +1281,8 @@ class VideoWindow(QMainWindow):
             LOG.exception("could not open log file")
 
     # ---------- menu / controls ----------
-    def contextMenuEvent(self, ev):
-        menu = QMenu(self)
-
-        act_top = menu.addAction("Always on top")
-        act_top.setCheckable(True)
-        act_top.setChecked(bool(self.windowFlags() & Qt.WindowStaysOnTopHint))
-        act_top.triggered.connect(self._toggle_top)
-
-        act_mir = menu.addAction("Mirror")
-        act_mir.setCheckable(True)
-        act_mir.setChecked(self.mirrored)
-        act_mir.triggered.connect(self._toggle_mirror)
-
-        act_fv = menu.addAction("Flip vertical")
-        act_fv.setCheckable(True)
-        act_fv.setChecked(self.flip_v)
-        act_fv.triggered.connect(self._toggle_flip_v)
-
-        act_sharp = menu.addAction("Extra sharpen (PC filter)")
-        act_sharp.setCheckable(True)
-        act_sharp.setChecked(self.reader.sharpen_enabled)
-        act_sharp.setEnabled(NUMPY_AVAILABLE)
-        act_sharp.triggered.connect(self._toggle_sharpen)
-
-        rot_menu = menu.addMenu("Rotation")
-        rot_grp = QActionGroup(rot_menu)
-        for label, val in [("Auto (from phone)", None), ("0 deg", 0), ("90 deg", 90),
-                           ("180 deg", 180), ("270 deg", 270)]:
-            a = rot_menu.addAction(label)
-            a.setCheckable(True)
-            a.setChecked(self.reader.manual_rot == val)
-            a.triggered.connect(lambda _=False, v=val: self._set_rotation(v))
-            rot_grp.addAction(a)
-
-        act_fs = menu.addAction("Fullscreen")
-        act_fs.setCheckable(True)
-        act_fs.setChecked(self.isFullScreen())
-        act_fs.triggered.connect(self._toggle_fullscreen)
-
-        # Remote Phone Controls (over USB or Wi-Fi!)
-        phone_menu = menu.addMenu("Phone Camera & Quality")
+    def _add_phone_menu(self, parent_menu):
+        phone_menu = parent_menu.addMenu("Phone Camera & Quality")
         cur_facing = self._phone_meta.get("facing", 0)
         act_sw = phone_menu.addAction(
             "Switch to Back camera" if cur_facing == 1 else "Switch to Front camera")
@@ -1282,15 +1333,7 @@ class VideoWindow(QMainWindow):
             phone_menu.addAction("Turn Torch OFF" if torch_on else "Turn Torch ON",
                                  lambda: self.reader.send_command(f"torch={0 if torch_on else 1}"))
 
-        # Wireless helpers
-        wifi_menu = menu.addMenu("Wireless (Wi-Fi)")
-        ips = get_local_ipv4_addresses()
-        ip_text = f"{ips[0]}:{PORT}" if ips else f"Port {PORT}"
-        wifi_menu.addAction(f"Copy PC Wi-Fi address ({ip_text})",
-                            lambda: QApplication.clipboard().setText(ips[0] if ips else ""))
-        wifi_menu.addAction("Connect ADB over Wi-Fi (IP:Port)...", self._prompt_adb_wifi)
-
-        menu.addSeparator()
+    def _add_vcam_actions(self, menu):
         if VIRTUAL_CAM_AVAILABLE:
             act_vc = menu.addAction("Virtual camera (Discord / Meet / Zoom)")
             act_vc.setCheckable(True)
@@ -1305,9 +1348,63 @@ class VideoWindow(QMainWindow):
             act_vc = menu.addAction(f"Virtual camera unavailable ({self._vcam_error})")
             act_vc.setEnabled(False)
 
+    def contextMenuEvent(self, ev):
+        menu = QMenu(self)
+
+        act_top = menu.addAction("Always on top")
+        act_top.setCheckable(True)
+        act_top.setChecked(bool(self.windowFlags() & Qt.WindowStaysOnTopHint))
+        act_top.triggered.connect(self._toggle_top)
+
+        act_mir = menu.addAction("Mirror")
+        act_mir.setCheckable(True)
+        act_mir.setChecked(self.mirrored)
+        act_mir.triggered.connect(self._toggle_mirror)
+
+        act_fv = menu.addAction("Flip vertical")
+        act_fv.setCheckable(True)
+        act_fv.setChecked(self.flip_v)
+        act_fv.triggered.connect(self._toggle_flip_v)
+
+        act_sharp = menu.addAction("Extra sharpen (PC filter)")
+        act_sharp.setCheckable(True)
+        act_sharp.setChecked(self.reader.sharpen_enabled)
+        act_sharp.setEnabled(NUMPY_AVAILABLE)
+        act_sharp.triggered.connect(self._toggle_sharpen)
+
+        rot_menu = menu.addMenu("Rotation")
+        rot_grp = QActionGroup(rot_menu)
+        for label, val in [("Auto (from phone)", None), ("0 deg", 0), ("90 deg", 90),
+                           ("180 deg", 180), ("270 deg", 270)]:
+            a = rot_menu.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.reader.manual_rot == val)
+            a.triggered.connect(lambda _=False, v=val: self._set_rotation(v))
+            rot_grp.addAction(a)
+
+        act_fs = menu.addAction("Fullscreen")
+        act_fs.setCheckable(True)
+        act_fs.setChecked(self.isFullScreen())
+        act_fs.triggered.connect(self._toggle_fullscreen)
+
+        self._add_phone_menu(menu)
+
+        # Wireless helpers
+        wifi_menu = menu.addMenu("Wireless (Wi-Fi)")
+        ips = get_local_ipv4_addresses()
+        ip_text = f"{ips[0]}:{PORT}" if ips else f"Port {PORT}"
+        wifi_menu.addAction(f"Copy PC Wi-Fi address ({ip_text})",
+                            lambda: QApplication.clipboard().setText(ips[0] if ips else ""))
+        wifi_menu.addAction("Connect ADB over Wi-Fi (IP:Port)...", self._prompt_adb_wifi)
+
         menu.addSeparator()
+        self._add_vcam_actions(menu)
+
+        menu.addSeparator()
+        if self._tray is not None:
+            menu.addAction("Hide to tray (H)", self.hide_to_tray)
         menu.addAction("Open log file", self._open_log)
-        menu.addAction("Close", self.close)
+        menu.addAction("Quit USBCam", self.close)
         menu.exec(ev.globalPos())
 
     def _prompt_adb_wifi(self):
@@ -1357,6 +1454,8 @@ class VideoWindow(QMainWindow):
             self.showNormal()
         elif ev.key() == Qt.Key_F11:
             self._toggle_fullscreen()
+        elif ev.key() == Qt.Key_H:
+            self.hide_to_tray()
 
     # ---------- drag & resize (frameless: manual hit-test on edges) ----------
     M = 6
@@ -1418,6 +1517,8 @@ class VideoWindow(QMainWindow):
         self._move_offset = None
 
     def closeEvent(self, ev):
+        if self._tray is not None:
+            self._tray.hide()
         self._stop_vcam()
         self.adb_thread.stop()
         self.adb_thread.wait(3000)
@@ -1433,8 +1534,12 @@ def main():
              AV_AVAILABLE, NUMPY_AVAILABLE, VIRTUAL_CAM_AVAILABLE)
     app = QApplication(sys.argv)
     win = VideoWindow()
+    app.setWindowIcon(win._app_icon)
     win.resize(1280, 720)
-    win.show()
+    if "--tray" in sys.argv[1:]:
+        win.hide_to_tray()
+    else:
+        win.show()
     sys.exit(app.exec())
 
 
