@@ -49,7 +49,7 @@ final class FrameSender {
         }
     }
 
-    private final BlockingQueue<Packet> inbox = new ArrayBlockingQueue<>(10);
+    private final BlockingQueue<Packet> inbox = new ArrayBlockingQueue<>(3);
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile Listener listener;
 
@@ -249,7 +249,7 @@ final class FrameSender {
             s.bind(null);
             s.connect(new InetSocketAddress(host, port), timeoutMs);
             s.setTcpNoDelay(true);
-            s.setSendBufferSize(256 * 1024);
+            s.setSendBufferSize(32 * 1024);
             s.setSoTimeout(0);
             return s;
         } catch (IOException e) {

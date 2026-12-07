@@ -91,8 +91,9 @@ def test_tcp_protocols():
         flags = 0x00 | (1 << 1) | receiver.FLAG_KEYFRAME
         send_pkt(sock, bytes([receiver.MAGIC_VIDEO, receiver.CODEC_JPEG, flags]) + jpg)
         time.sleep(0.1)
-        img, cnt2, _, _, _ = reader.get_frame()
-        assert cnt2 > cnt and (img.width(), img.height()) == (90, 160), "Expected 90deg rotated JPEG"
+        img, _, rot_deg, cnt2, _, _, _ = reader.get_frame_state()
+        assert cnt2 > cnt and (img.width(), img.height()) == (160, 90) and rot_deg == 90, \
+            f"Expected JPEG 160x90 with rot_deg=90, got {(img.width(), img.height())} rot={rot_deg}"
 
         # 4) Real H.264 stream (with 90-deg rotation)
         reader.sharpen_enabled = False
@@ -102,10 +103,11 @@ def test_tcp_protocols():
             fl = (1 << 1) | (receiver.FLAG_KEYFRAME if is_key else 0)
             send_pkt(sock, bytes([receiver.MAGIC_VIDEO, receiver.CODEC_H264, fl]) + data)
         time.sleep(0.25)
-        img, cnt3, _, codec_id, _ = reader.get_frame()
+        img, _, rot_deg, cnt3, _, codec_id, _ = reader.get_frame_state()
         assert cnt3 > cnt2, "H.264 frames were not decoded"
         assert codec_id == receiver.CODEC_H264
-        assert (img.width(), img.height()) == (180, 320), f"Expected rotated H.264 180x320, got {img.width()}x{img.height()}"
+        assert (img.width(), img.height()) == (320, 180) and rot_deg == 90, \
+            f"Expected H.264 320x180 rot=90, got {img.width()}x{img.height()} rot={rot_deg}"
 
         # 5) Bidirectional command PC -> Phone
         assert reader.send_command("facing=1")

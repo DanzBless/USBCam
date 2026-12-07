@@ -11,6 +11,7 @@ Features:
 - Bidirectional remote camera control (switch camera, resolution, codec,
   quality, fps, focus lock, torch) over both USB and Wi-Fi.
 """
+from collections import deque
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ import zipfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QColor, QFont, QImage, QPainter, QPixmap, QTransform
 from PySide6.QtWidgets import QApplication, QInputDialog, QMainWindow, QMenu
 
@@ -466,22 +467,25 @@ class AdbSetupThread(QThread):
 # ---------------------------------------------------------------------------
 
 def apply_sharpen_rgb(arr):
-    """Fast subtle unsharp-mask sharpening on an (H, W, 3) uint8 RGB array."""
+    """Fast subtle unsharp-mask sharpening on an (H, W, 3) or (H, W, 4) uint8 array."""
     if not NUMPY_AVAILABLE or arr.shape[0] < 3 or arr.shape[1] < 3:
         return arr
-    # Integer math avoids float allocation for 1080p/4K frames:
-    # out = clip(arr + 0.35 * (arr - box_blur_neighbors))
-    center = arr[1:-1, 1:-1].astype(np.int16)
+    rgb = arr[:, :, :3]
+    center = rgb[1:-1, 1:-1].astype(np.int16)
     blur = (
-        arr[:-2, 1:-1].astype(np.int16)
-        + arr[2:, 1:-1].astype(np.int16)
-        + arr[1:-1, :-2].astype(np.int16)
-        + arr[1:-1, 2:].astype(np.int16)
+        rgb[:-2, 1:-1].astype(np.int16)
+        + rgb[2:, 1:-1].astype(np.int16)
+        + rgb[1:-1, :-2].astype(np.int16)
+        + rgb[1:-1, 2:].astype(np.int16)
     ) >> 2
     sharp = center + ((center - blur) * 35 // 100)
     out = arr.copy()
-    out[1:-1, 1:-1] = np.clip(sharp, 0, 255).astype(np.uint8)
+    out[1:-1, 1:-1, :3] = np.clip(sharp, 0, 255).astype(np.uint8)
     return out
+
+
+class _FrameNotifier(QObject):
+    frame_ready = Signal()
 
 
 # ---------------------------------------------------------------------------
@@ -489,20 +493,24 @@ def apply_sharpen_rgb(arr):
 # ---------------------------------------------------------------------------
 
 class FrameReader(threading.Thread):
-    """TCP server on 0.0.0.0:PORT accepting both USB (`127.0.0.1`) and Wi-Fi phones."""
+    """TCP server on 0.0.0.0:PORT accepting both USB (`127.0.0.1`) and Wi-Fi phones.
+    Decouples socket reads from video decoding so OS TCP buffers never accumulate lag."""
 
-    def __init__(self, host="0.0.0.0", port=PORT):
+    def __init__(self, host="0.0.0.0", port=PORT, on_frame=None):
         super().__init__(name="frame-reader", daemon=True)
         self.server = None
         self.sock = None
         self._sock_lock = threading.Lock()
         self.lock = threading.Lock()
-        self.current = None        # QImage (detached RGB888)
+        self.current = None        # QImage (Format_RGB32 / RGB888)
+        self._current_backing = None
+        self.current_rot_deg = 0
         self.counter = 0
         self.host = host
         self.port = port
         self.stop_flag = False
         self.error = None
+        self._on_frame = on_frame
 
         self.transport_label = ""
         self.active_codec = CODEC_JPEG
@@ -510,12 +518,19 @@ class FrameReader(threading.Thread):
         self.sharpen_enabled = False
         self.manual_rot = None     # None = auto from phone, else 0/90/180/270
 
+        self._pkt_cond = threading.Condition()
+        self._pkt_queue = deque()
+        self._session_seq = 0
+        self._last_idr_req = 0.0
+
         self._codec_ctx = None
         self._decoder_codec_id = None
         self._config_bytes = b""
 
     def stop(self):
         self.stop_flag = True
+        with self._pkt_cond:
+            self._pkt_cond.notify_all()
         with self._sock_lock:
             socks = (self.sock, self.server)
         for s in socks:
@@ -551,7 +566,8 @@ class FrameReader(threading.Thread):
             return self._codec_ctx
         name = "h264" if codec_id == CODEC_H264 else "hevc"
         ctx = av.CodecContext.create(name, "r")
-        ctx.thread_type = "AUTO"
+        ctx.thread_type = "SLICE"
+        ctx.thread_count = 4
         try:
             ctx.flags |= av.codec.context.Flags.low_delay
         except Exception:
@@ -573,6 +589,9 @@ class FrameReader(threading.Thread):
             LOG.exception("failed to open TCP listener")
             return
 
+        dec_thread = threading.Thread(target=self._decode_loop, name="frame-decoder", daemon=True)
+        dec_thread.start()
+
         while not self.stop_flag:
             try:
                 conn, addr = self.server.accept()
@@ -584,20 +603,23 @@ class FrameReader(threading.Thread):
             LOG.info("phone stream connected via %s", transport)
             try:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 64 * 1024)
                 conn.settimeout(4.0)
                 with self._sock_lock:
                     self.sock = conn
-                self._reset_decoder()
+                with self._pkt_cond:
+                    self._session_seq += 1
+                    self._pkt_queue.clear()
+                    self._pkt_cond.notify_all()
                 with self.lock:
                     self.transport_label = transport
                     self.current = None
+                    self._current_backing = None
                     self.counter = 0
                 if not AV_AVAILABLE:
-                    # Ask phone to use JPEG when PyAV is not available
                     self.send_command("codec=1")
                 while not self.stop_flag:
-                    self.read_frame(conn)
+                    self._rx_packet(conn)
             except OSError as exc:
                 LOG.info("phone stream disconnected (%s): %s", transport, exc)
             finally:
@@ -611,7 +633,7 @@ class FrameReader(threading.Thread):
                 with self.lock:
                     self.transport_label = ""
 
-    def read_frame(self, s):
+    def _rx_packet(self, s):
         header = self.recv_exact(s, 4)
         (length,) = struct.unpack("<I", header)
         if length <= 1 or length > 25 * 1024 * 1024:
@@ -638,39 +660,77 @@ class FrameReader(threading.Thread):
             is_key = bool(flags & FLAG_KEYFRAME)
             data = payload[3:]
         else:
-            # Legacy JPEG packet: payload[0] = facing (0/1), payload[1:] = JPEG
             codec_id = CODEC_JPEG
             rot_idx = 0
             is_config = False
             is_key = True
             data = payload[1:]
 
-        img = self._decode_packet(codec_id, rot_idx, is_config, is_key, data)
-        if img is not None and not img.isNull():
-            with self.lock:
-                self.active_codec = codec_id
-                self.current = img
-                self.counter += 1
+        with self._pkt_cond:
+            item = (self._session_seq, codec_id, rot_idx, is_config, is_key, data)
+            if codec_id == CODEC_JPEG:
+                # Only keep newest JPEG in queue
+                self._pkt_queue.clear()
+                self._pkt_queue.append(item)
+            elif is_key and not is_config:
+                # Keyframe arrived: discard stale non-config frames ahead of it
+                kept = [x for x in self._pkt_queue if x[3]]
+                self._pkt_queue.clear()
+                self._pkt_queue.extend(kept)
+                self._pkt_queue.append(item)
+            else:
+                self._pkt_queue.append(item)
+                if len(self._pkt_queue) > 3:
+                    now = time.monotonic()
+                    if now - self._last_idr_req > 0.35:
+                        self._last_idr_req = now
+                        self.send_command("idr=1")
+            self._pkt_cond.notify()
+
+    def _decode_loop(self):
+        last_seq = -1
+        while not self.stop_flag:
+            with self._pkt_cond:
+                while not self.stop_flag and not self._pkt_queue:
+                    self._pkt_cond.wait(timeout=0.25)
+                if self.stop_flag:
+                    break
+                seq, codec_id, rot_idx, is_config, is_key, data = self._pkt_queue.popleft()
+
+            if seq != last_seq:
+                self._reset_decoder()
+                last_seq = seq
+
+            decoded = self._decode_packet(codec_id, rot_idx, is_config, is_key, data)
+            if decoded is not None:
+                img, backing, rot_deg = decoded
+                if img is not None and not img.isNull():
+                    with self.lock:
+                        self.active_codec = codec_id
+                        self.current = img
+                        self._current_backing = backing
+                        self.current_rot_deg = rot_deg
+                        self.counter += 1
+                    cb = self._on_frame
+                    if cb is not None:
+                        cb()
 
     def _decode_packet(self, codec_id: int, rot_idx: int, is_config: bool,
                        is_key: bool, data: bytes):
-        effective_rot = (self.manual_rot // 90) if self.manual_rot is not None else rot_idx
+        rot_deg = self.manual_rot if self.manual_rot is not None else (rot_idx * 90)
 
         if codec_id == CODEC_JPEG:
             img = QImage.fromData(data, "JPEG")
             if img.isNull():
                 return None
-            if effective_rot:
-                t = QTransform().rotate(effective_rot * 90)
-                img = img.transformed(t, Qt.SmoothTransformation)
             if self.sharpen_enabled and NUMPY_AVAILABLE:
-                rgb_img = img.convertToFormat(QImage.Format_RGB888)
+                rgb_img = img.convertToFormat(QImage.Format_RGB32)
                 w, h = rgb_img.width(), rgb_img.height()
                 arr = np.frombuffer(rgb_img.constBits(), dtype=np.uint8)
-                arr = arr.reshape(h, rgb_img.bytesPerLine())[:, : w * 3].reshape(h, w, 3)
+                arr = arr.reshape(h, rgb_img.bytesPerLine())[:, : w * 4].reshape(h, w, 4)
                 sharp = apply_sharpen_rgb(arr)
-                return QImage(sharp.data, w, h, w * 3, QImage.Format_RGB888).copy()
-            return img
+                return QImage(sharp.data, w, h, w * 4, QImage.Format_RGB32), sharp, rot_deg
+            return img, None, rot_deg
 
         if not AV_AVAILABLE:
             return None
@@ -689,7 +749,6 @@ class FrameReader(threading.Thread):
 
         packet_bytes = data
         if is_key and self._config_bytes:
-            # Prepending SPS/PPS/VPS on keyframe makes mid-stream joins instant
             packet_bytes = self._config_bytes + data
             self._config_bytes = b""
 
@@ -705,13 +764,12 @@ class FrameReader(threading.Thread):
             return None
 
         vf = frames[-1]
-        rgb = vf.to_ndarray(format="rgb24")
-        if effective_rot:
-            rgb = np.ascontiguousarray(np.rot90(rgb, k=-effective_rot))
+        bgra = vf.to_ndarray(format="bgra")
         if self.sharpen_enabled:
-            rgb = apply_sharpen_rgb(rgb)
-        h, w, _ = rgb.shape
-        return QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            bgra = apply_sharpen_rgb(bgra)
+        h, w, _ = bgra.shape
+        img = QImage(bgra.data, w, h, w * 4, QImage.Format_RGB32)
+        return img, bgra, rot_deg
 
     @staticmethod
     def recv_exact(s, n):
@@ -727,6 +785,11 @@ class FrameReader(threading.Thread):
     def get_frame(self):
         with self.lock:
             return self.current, self.counter, self.transport_label, self.active_codec, self.meta
+
+    def get_frame_state(self):
+        with self.lock:
+            return (self.current, self._current_backing, self.current_rot_deg,
+                    self.counter, self.transport_label, self.active_codec, self.meta)
 
 
 # ---------------------------------------------------------------------------
@@ -745,7 +808,10 @@ class VideoWindow(QMainWindow):
         self.discovery = WifiDiscoveryThread()
         self.discovery.start()
 
-        self.reader = FrameReader()
+        self._notifier = _FrameNotifier(self)
+        self._notifier.frame_ready.connect(self.tick, Qt.QueuedConnection)
+
+        self.reader = FrameReader(on_frame=self._notifier.frame_ready.emit)
         self.reader.start()
 
         self.adb_thread = AdbSetupThread()
@@ -757,6 +823,8 @@ class VideoWindow(QMainWindow):
         self._last_counter = -1
         self._pixmap = None
         self._last_image = None
+        self._last_backing = None
+        self._rot_deg = 0
         self._drag_offset = None
         self._resize_mode = None
         self._resize_from = None
@@ -778,7 +846,7 @@ class VideoWindow(QMainWindow):
         self._set_status(self._status)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(10)
+        self.timer.start(100)
 
     # ---------- status / title ----------
     def _set_status(self, msg):
@@ -808,29 +876,31 @@ class VideoWindow(QMainWindow):
             self._paint_message(p)
             return
 
-        dpr = self.devicePixelRatioF()
-        target_px = QSize(max(1, round(self.width() * dpr)),
-                          max(1, round(self.height() * dpr)))
-        scaled = self._pixmap.scaled(target_px, Qt.KeepAspectRatio,
-                                     Qt.SmoothTransformation)
-        scaled.setDevicePixelRatio(dpr)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        pw = self._pixmap.width()
+        ph = self._pixmap.height()
+        if pw <= 0 or ph <= 0:
+            return
 
-        logical_w = scaled.width() / dpr
-        logical_h = scaled.height() / dpr
-        x = (self.width() - logical_w) / 2.0
-        y = (self.height() - logical_h) / 2.0
+        rot = self._rot_deg % 360
+        eff_w, eff_h = (ph, pw) if rot in (90, 270) else (pw, ph)
+        win_w, win_h = float(self.width()), float(self.height())
+        scale = min(win_w / eff_w, win_h / eff_h)
+        draw_w = eff_w * scale
+        draw_h = eff_h * scale
+        raw_w, raw_h = (draw_h, draw_w) if rot in (90, 270) else (draw_w, draw_h)
 
+        p.save()
+        p.translate(win_w / 2.0, win_h / 2.0)
         sx = -1.0 if self.mirrored else 1.0
         sy = -1.0 if self.flip_v else 1.0
         if sx != 1.0 or sy != 1.0:
-            p.save()
-            p.translate(x + (logical_w if sx < 0 else 0.0),
-                        y + (logical_h if sy < 0 else 0.0))
             p.scale(sx, sy)
-            p.drawPixmap(0, 0, scaled)
-            p.restore()
-        else:
-            p.drawPixmap(int(round(x)), int(round(y)), scaled)
+        if rot:
+            p.rotate(rot)
+        p.drawPixmap(QRectF(-raw_w / 2.0, -raw_h / 2.0, raw_w, raw_h),
+                     self._pixmap, QRectF(0.0, 0.0, float(pw), float(ph)))
+        p.restore()
 
     def _paint_message(self, p):
         w, h = self.width(), self.height()
@@ -873,15 +943,17 @@ class VideoWindow(QMainWindow):
                 self.update()
             return
 
-        img, counter, transport, codec_id, meta = self.reader.get_frame()
+        img, backing, rot_deg, counter, transport, codec_id, meta = self.reader.get_frame_state()
         if counter == self._last_counter or img is None:
             return
         self._last_counter = counter
         self._transport = transport
         self._codec_id = codec_id
         self._phone_meta = meta
+        self._rot_deg = rot_deg
 
         if not img.isNull():
+            self._last_backing = backing
             self._last_image = img
             self._pixmap = QPixmap.fromImage(img)
             self._last_frame_at = time.time()
@@ -891,7 +963,8 @@ class VideoWindow(QMainWindow):
                 self._fps = self._fps_frames / (now - self._fps_t0)
                 self._fps_frames = 0
                 self._fps_t0 = now
-                w, h = img.width(), img.height()
+                iw, ih = img.width(), img.height()
+                w, h = (ih, iw) if (rot_deg % 360) in (90, 270) else (iw, ih)
                 cname = CODEC_NAMES.get(codec_id, "?")
                 tlabel = transport or "Connected"
                 self.setWindowTitle(
@@ -904,10 +977,14 @@ class VideoWindow(QMainWindow):
         if self._vcam is None:
             return
         try:
+            src = img
+            rot = self._rot_deg % 360
+            if rot:
+                src = src.transformed(QTransform().rotate(rot), Qt.SmoothTransformation)
             w, h = self._vcam.width, self._vcam.height
-            scaled = img
-            if img.width() != w or img.height() != h:
-                scaled = img.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            scaled = src
+            if src.width() != w or src.height() != h:
+                scaled = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
             if scaled.format() != QImage.Format_RGB888:
                 scaled = scaled.convertToFormat(QImage.Format_RGB888)
             buf = scaled.constBits()
@@ -930,7 +1007,9 @@ class VideoWindow(QMainWindow):
             self._vcam_error = "no frame yet"
             return
         img = self._pixmap.toImage()
-        w, h = img.width(), img.height()
+        iw, ih = img.width(), img.height()
+        rot = self._rot_deg % 360
+        w, h = (ih, iw) if rot in (90, 270) else (iw, ih)
         if w == 0 or h == 0:
             self._vcam_error = "empty frame"
             return

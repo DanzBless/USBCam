@@ -325,7 +325,7 @@ public class MainActivity extends Activity {
         videoCard.addView(orientSpinner);
 
         stabCheck = new CheckBox(this);
-        stabCheck.setText("Video stabilization (OIS / EIS)");
+        stabCheck.setText("EIS stabilization (OIS is always on; EIS adds slight delay)");
         stabCheck.setTextColor(0xFFE5EAF2);
         stabCheck.setOnCheckedChangeListener((b, c) -> {
             if (suppressUiCallbacks) return;
@@ -531,7 +531,7 @@ public class MainActivity extends Activity {
                     CONN_LABELS.length));
             orientSpinner.setSelection(clampIdx(prefs.getInt("orient", StreamConfig.DEFAULT_ORIENT),
                     ORIENT_LABELS.length));
-            stabCheck.setChecked(prefs.getBoolean("stab", true));
+            stabCheck.setChecked(prefs.getBoolean("eis_stab", false));
             crispCheck.setChecked(prefs.getInt("sharp", StreamConfig.DEFAULT_SHARP) == StreamConfig.SHARP_CRISP);
             wifiIpInput.setText(prefs.getString("wifi_host", ""));
         } finally {
@@ -548,7 +548,7 @@ public class MainActivity extends Activity {
                 .putInt("fps", FPS_VALUES[fpsSpinner.getSelectedItemPosition()])
                 .putInt("conn_mode", connSpinner.getSelectedItemPosition())
                 .putInt("orient", orientSpinner.getSelectedItemPosition())
-                .putBoolean("stab", stabCheck.isChecked())
+                .putBoolean("eis_stab", stabCheck.isChecked())
                 .putInt("sharp", crispCheck.isChecked() ? StreamConfig.SHARP_CRISP : StreamConfig.SHARP_NATURAL)
                 .putString("wifi_host", wifiIpInput.getText().toString().trim())
                 .apply();

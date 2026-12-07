@@ -199,7 +199,7 @@ public class JpegStreamService extends Service {
     private volatile int rotationDegrees = 0;
 
     // Live ISP / lens controls
-    private boolean stabilization = true;
+    private boolean stabilization = false; // EIS off by default (OIS remains on; EIS adds lookahead delay)
     private int sharpness = StreamConfig.DEFAULT_SHARP;
     private int evIndex = 0;
     private int evMin = 0;
@@ -792,15 +792,10 @@ public class JpegStreamService extends Service {
                     torch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
         }
 
-        // Optical + Video stabilization
+        // Optical stabilization (0ms latency -> always prefer ON) + EIS (opt-in, adds lookahead)
         int[] oisModes = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
-        if (oisModes != null) {
-            int wantOis = stabilization
-                    ? CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-                    : CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF;
-            if (contains(oisModes, wantOis)) {
-                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, wantOis);
-            }
+        if (oisModes != null && contains(oisModes, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON);
         }
         int[] eisModes = cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
         if (eisModes != null) {
@@ -931,6 +926,9 @@ public class JpegStreamService extends Service {
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        if (Build.VERSION.SDK_INT >= 29) {
+            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
         }
