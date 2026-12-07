@@ -36,4 +36,5 @@ if win._vcam is None:
     sys.exit(1)
 print("after 30 sends: error =", win._vcam_error, "| device:", win._vcam.device)
 win._stop_vcam()
+win.close()
 print("VCAM PIPELINE OK")

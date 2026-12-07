@@ -488,6 +488,166 @@ class _FrameNotifier(QObject):
     frame_ready = Signal()
 
 
+class VcamWorker(threading.Thread):
+    """Pushes frames asynchronously to OBS Virtual Camera (1920x1080) so Discord /
+    Meet / Zoom detect the webcam immediately and never stall the preview window."""
+
+    def __init__(self, width=1920, height=1080, fps=30):
+        super().__init__(name="vcam-worker", daemon=True)
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.cam = None
+        self.error = None
+        self._cond = threading.Condition()
+        self._ready = threading.Event()
+        self._stop = False
+        self._pending = None  # (QImage, backing_ref, rot_deg, flip_v, mirror)
+        self._standby = self._make_standby_frame(width, height)
+        self._canvas = np.zeros((height, width, 3), dtype=np.uint8)
+        self._has_video = False
+
+    @staticmethod
+    def _make_standby_frame(w, h):
+        img = QImage(w, h, QImage.Format_BGR888)
+        img.fill(QColor(16, 19, 24))
+        p = QPainter(img)
+        p.setPen(QColor(220, 226, 236))
+        f1 = QFont()
+        f1.setPointSize(38)
+        f1.setBold(True)
+        p.setFont(f1)
+        p.drawText(QRect(0, h // 2 - 60, w, 70), Qt.AlignCenter, "USBCam Ready")
+        p.setPen(QColor(135, 150, 170))
+        f2 = QFont()
+        f2.setPointSize(20)
+        p.setFont(f2)
+        p.drawText(QRect(0, h // 2 + 15, w, 50), Qt.AlignCenter,
+                   "Waiting for phone camera (USB or Wi-Fi)...")
+        p.end()
+        buf = np.frombuffer(img.constBits(), dtype=np.uint8)
+        return np.array(buf.reshape(h, img.bytesPerLine())[:, : w * 3].reshape(h, w, 3),
+                        dtype=np.uint8, copy=True)
+
+    def open(self):
+        self.start()
+        self._ready.wait(timeout=5.0)
+        if self.error is not None:
+            raise RuntimeError(self.error)
+        if self.cam is None:
+            raise RuntimeError("virtual camera timed out on startup")
+        return self.cam
+
+    def submit(self, img, backing_ref, rot_deg, flip_v, mirror):
+        with self._cond:
+            self._pending = (img, backing_ref, rot_deg, flip_v, mirror)
+            self._cond.notify()
+
+    def stop(self):
+        self._stop = True
+        with self._cond:
+            self._cond.notify_all()
+        if self.is_alive():
+            self.join(timeout=2.0)
+
+    def _to_bgr_canvas(self, img, rot_deg, flip_v, mirror):
+        w, h = self.width, self.height
+        rot = rot_deg % 360
+
+        # Fast path when frame is already 1920x1080 BGRA upright
+        if (rot == 0 and img.width() == w and img.height() == h
+                and img.format() == QImage.Format_RGB32):
+            buf = np.frombuffer(img.constBits(), dtype=np.uint8)
+            bgr = buf.reshape(h, img.bytesPerLine() // 4, 4)[:, :w, :3]
+            if flip_v:
+                bgr = bgr[::-1, :]
+            if mirror:
+                bgr = bgr[:, ::-1]
+            return np.array(bgr, dtype=np.uint8, copy=True)
+
+        src = img
+        if rot:
+            src = src.transformed(QTransform().rotate(rot), Qt.SmoothTransformation)
+
+        sw, sh = src.width(), src.height()
+        if sw <= 0 or sh <= 0:
+            return self._standby
+
+        # Aspect-ratio-preserving fit inside 1920x1080 (prevents stretched portrait faces)
+        scale = min(w / sw, h / sh)
+        tw = max(1, min(w, round(sw * scale)))
+        th = max(1, min(h, round(sh * scale)))
+        if sw != tw or sh != th:
+            src = src.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        if src.format() != QImage.Format_BGR888:
+            src = src.convertToFormat(QImage.Format_BGR888)
+
+        buf = np.frombuffer(src.constBits(), dtype=np.uint8)
+        bgr = buf.reshape(th, src.bytesPerLine())[:, : tw * 3].reshape(th, tw, 3)
+        if flip_v:
+            bgr = bgr[::-1, :]
+        if mirror:
+            bgr = bgr[:, ::-1]
+
+        if tw == w and th == h:
+            return np.array(bgr, dtype=np.uint8, copy=True)
+
+        self._canvas.fill(0)
+        x0 = (w - tw) // 2
+        y0 = (h - th) // 2
+        self._canvas[y0:y0 + th, x0:x0 + tw] = bgr
+        return self._canvas
+
+    def run(self):
+        try:
+            self.cam = pyvirtualcam.Camera(
+                width=self.width, height=self.height, fps=self.fps,
+                fmt=pyvirtualcam.PixelFormat.BGR)
+            self.cam.send(self._standby)
+        except Exception as exc:
+            self.error = str(exc)
+            if self.cam is not None:
+                try:
+                    self.cam.close()
+                except Exception:
+                    pass
+                self.cam = None
+            self._ready.set()
+            return
+
+        self._ready.set()
+        try:
+            while not self._stop:
+                item = None
+                with self._cond:
+                    if self._pending is None and not self._stop:
+                        self._cond.wait(timeout=0.25)
+                    if self._stop:
+                        break
+                    item = self._pending
+                    self._pending = None
+
+                if item is None:
+                    if not self._has_video:
+                        self.cam.send(self._standby)
+                    continue
+
+                img, _backing, rot_deg, flip_v, mirror = item
+                frame_bgr = self._to_bgr_canvas(img, rot_deg, flip_v, mirror)
+                self.cam.send(frame_bgr)
+                self._has_video = True
+        except Exception as exc:
+            self.error = str(exc)
+            LOG.exception("virtual camera worker send failed")
+        finally:
+            if self.cam is not None:
+                try:
+                    self.cam.close()
+                except Exception:
+                    pass
+                self.cam = None
+
+
 # ---------------------------------------------------------------------------
 # frame server + H.264 / HEVC / JPEG decoder
 # ---------------------------------------------------------------------------
@@ -820,6 +980,7 @@ class VideoWindow(QMainWindow):
 
         self.mirrored = False
         self.flip_v = False
+        self.mirror_vcam = False
         self._last_counter = -1
         self._pixmap = None
         self._last_image = None
@@ -838,12 +999,16 @@ class VideoWindow(QMainWindow):
         self._codec_id = CODEC_JPEG
         self._phone_meta = {}
 
+        self._vcam_worker = None
         self._vcam = None
         self._vcam_error = None
         if not VIRTUAL_CAM_AVAILABLE:
             self._vcam_error = "pyvirtualcam/numpy not installed"
+        else:
+            # Auto-start OBS Virtual Camera on launch so Discord / Meet / Zoom detect it immediately
+            self._start_vcam()
 
-        self._set_status(self._status)
+        self._set_status(self._with_vcam(self._status))
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(100)
@@ -862,9 +1027,10 @@ class VideoWindow(QMainWindow):
 
     def _with_vcam(self, msg):
         if self._vcam is not None:
-            return msg + "\n(virtual camera ON)"
+            dev = getattr(self._vcam, "device", "OBS Virtual Camera")
+            return msg + f'\nVirtual camera ON -> select "{dev}" in Discord / Meet / Zoom'
         if self._vcam_error:
-            return msg + "\n(virtual camera unavailable)"
+            return msg + f"\n(virtual camera unavailable: {self._vcam_error})"
         return msg
 
     # ---------- drawing ----------
@@ -974,28 +1140,14 @@ class VideoWindow(QMainWindow):
 
     # ---------- virtual camera ----------
     def _send_to_vcam(self, img):
-        if self._vcam is None:
+        if self._vcam_worker is None:
             return
-        try:
-            src = img
-            rot = self._rot_deg % 360
-            if rot:
-                src = src.transformed(QTransform().rotate(rot), Qt.SmoothTransformation)
-            w, h = self._vcam.width, self._vcam.height
-            scaled = src
-            if src.width() != w or src.height() != h:
-                scaled = src.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            if scaled.format() != QImage.Format_RGB888:
-                scaled = scaled.convertToFormat(QImage.Format_RGB888)
-            buf = scaled.constBits()
-            arr = np.frombuffer(buf, dtype=np.uint8)
-            arr = arr.reshape(scaled.height(), scaled.bytesPerLine())[:, : w * 3]
-            arr = arr.reshape(h, w, 3)
-            self._vcam.send(np.ascontiguousarray(arr))
-        except Exception as e:
-            LOG.exception("virtual camera send failed")
-            self._vcam_error = str(e)
+        if self._vcam_worker.error:
+            self._vcam_error = self._vcam_worker.error
             self._stop_vcam()
+            return
+        self._vcam_worker.submit(
+            img, self._last_backing, self._rot_deg, self.flip_v, self.mirror_vcam)
 
     def _start_vcam(self):
         if self._vcam is not None:
@@ -1003,43 +1155,30 @@ class VideoWindow(QMainWindow):
         if not VIRTUAL_CAM_AVAILABLE:
             self._vcam_error = "pyvirtualcam/numpy not installed"
             return
-        if self._pixmap is None:
-            self._vcam_error = "no frame yet"
-            return
-        img = self._pixmap.toImage()
-        iw, ih = img.width(), img.height()
-        rot = self._rot_deg % 360
-        w, h = (ih, iw) if rot in (90, 270) else (iw, ih)
-        if w == 0 or h == 0:
-            self._vcam_error = "empty frame"
-            return
-        if w > 1920:
-            h = int(h * 1920 / w)
-            w = 1920
-        if h > 1080:
-            w = int(w * 1080 / h)
-            h = 1080
-        # Ensure even dimensions for OBS Virtual Camera / YUV420 drivers
-        w = max(2, w - (w % 2))
-        h = max(2, h - (h % 2))
         try:
-            self._vcam = pyvirtualcam.Camera(width=w, height=h, fps=30)
+            worker = VcamWorker(width=1920, height=1080, fps=30)
+            self._vcam = worker.open()
+            self._vcam_worker = worker
             self._vcam_error = None
-            LOG.info("virtual camera started %dx%d", w, h)
-            self._status = self._with_vcam(self._status.split("\n(virtual")[0])
+            LOG.info("virtual camera started 1920x1080 (%s)", getattr(self._vcam, "device", ""))
+            self._status = self._with_vcam(self._status.split("\nVirtual camera")[0].split("\n(virtual")[0])
         except Exception as e:
             LOG.exception("virtual camera start failed")
             self._vcam_error = str(e)
             self._vcam = None
+            self._vcam_worker = None
 
     def _stop_vcam(self):
-        if self._vcam is not None:
+        if self._vcam_worker is not None:
+            self._vcam_worker.stop()
+            self._vcam_worker = None
+        elif self._vcam is not None:
             try:
                 self._vcam.close()
             except Exception:
                 pass
         self._vcam = None
-        self._status = self._with_vcam(self._status.split("\n(virtual")[0])
+        self._status = self._with_vcam(self._status.split("\nVirtual camera")[0].split("\n(virtual")[0])
 
     def _open_log(self):
         log_path = data_dir() / "usbcam.log"
@@ -1153,10 +1292,15 @@ class VideoWindow(QMainWindow):
 
         menu.addSeparator()
         if VIRTUAL_CAM_AVAILABLE:
-            act_vc = menu.addAction("Virtual camera (Meet/Zoom ...)")
+            act_vc = menu.addAction("Virtual camera (Discord / Meet / Zoom)")
             act_vc.setCheckable(True)
             act_vc.setChecked(self._vcam is not None)
             act_vc.triggered.connect(self._toggle_vcam)
+
+            act_mv = menu.addAction("Mirror virtual camera output")
+            act_mv.setCheckable(True)
+            act_mv.setChecked(self.mirror_vcam)
+            act_mv.triggered.connect(self._toggle_mirror_vcam)
         elif self._vcam_error:
             act_vc = menu.addAction(f"Virtual camera unavailable ({self._vcam_error})")
             act_vc.setEnabled(False)
@@ -1182,6 +1326,9 @@ class VideoWindow(QMainWindow):
     def _toggle_mirror(self):
         self.mirrored = not self.mirrored
         self.update()
+
+    def _toggle_mirror_vcam(self):
+        self.mirror_vcam = not self.mirror_vcam
 
     def _toggle_flip_v(self):
         self.flip_v = not self.flip_v
