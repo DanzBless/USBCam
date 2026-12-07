@@ -12,6 +12,11 @@ Features:
   quality, fps, focus lock, torch) over both USB and Wi-Fi.
 """
 from collections import deque
+import ctypes
+try:
+    import ctypes.wintypes
+except ImportError:
+    pass
 import json
 import logging
 import os
@@ -28,8 +33,12 @@ import zipfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import (
+    QAbstractNativeEventFilter, QObject, QRect, QRectF, QSize, Qt, QThread,
+    QTimer, Signal,
+)
 from PySide6.QtGui import QActionGroup, QColor, QFont, QIcon, QImage, QPainter, QPixmap, QTransform
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QInputDialog, QMainWindow, QMenu, QSystemTrayIcon,
 )
@@ -486,24 +495,54 @@ def apply_sharpen_rgb(arr):
     return out
 
 
+INSTANCE_PIPE = "USBCam_Instance_v2"
+
+
 def _make_app_icon() -> QIcon:
-    """Create a crisp camera icon programmatically for the window and system tray."""
-    pm = QPixmap(64, 64)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    p.setRenderHint(QPainter.Antialiasing, True)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(37, 99, 235))
-    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    p.setBrush(QColor(255, 255, 255))
-    p.drawRoundedRect(13, 20, 38, 26, 6, 6)
-    p.drawRoundedRect(24, 14, 16, 8, 3, 3)
-    p.setBrush(QColor(24, 30, 39))
-    p.drawEllipse(23, 24, 18, 18)
-    p.setBrush(QColor(96, 165, 250))
-    p.drawEllipse(27, 28, 10, 10)
-    p.end()
-    return QIcon(pm)
+    """Create a multi-resolution camera icon for the taskbar and Windows system tray."""
+    icon = QIcon()
+    for sz in (16, 20, 24, 32, 48, 64):
+        pm = QPixmap(sz, sz)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        s = sz / 64.0
+        p.scale(s, s)
+        p.setBrush(QColor(37, 99, 235))
+        p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawRoundedRect(13, 20, 38, 26, 6, 6)
+        p.drawRoundedRect(24, 14, 16, 8, 3, 3)
+        p.setBrush(QColor(24, 30, 39))
+        p.drawEllipse(23, 24, 18, 18)
+        p.setBrush(QColor(96, 165, 250))
+        p.drawEllipse(27, 28, 10, 10)
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+class _HotkeyFilter(QAbstractNativeEventFilter):
+    """Handles Windows global WM_HOTKEY (Ctrl+Alt+U) to toggle tray visibility."""
+
+    WM_HOTKEY = 0x0312
+
+    def __init__(self, hotkey_id, callback):
+        super().__init__()
+        self.hotkey_id = hotkey_id
+        self.callback = callback
+
+    def nativeEventFilter(self, eventType, message):
+        if os.name == "nt" and eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self.WM_HOTKEY and msg.wParam == self.hotkey_id:
+                    self.callback()
+                    return True, 0
+            except Exception:
+                pass
+        return False, 0
 
 
 class _FrameNotifier(QObject):
@@ -981,13 +1020,16 @@ class FrameReader(threading.Thread):
 class VideoWindow(QMainWindow):
     """Borderless window showing ONLY the video (plus status while waiting)."""
 
-    def __init__(self):
+    def __init__(self, enable_instance_server=False):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setMinimumSize(160, 90)
         self.setMouseTracking(True)
         self._app_icon = _make_app_icon()
         self.setWindowIcon(self._app_icon)
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(self._app_icon)
 
         self.discovery = WifiDiscoveryThread()
         self.discovery.start()
@@ -1034,8 +1076,15 @@ class VideoWindow(QMainWindow):
 
         self._set_status(self._with_vcam(self._status))
         self._tray = None
+        self._tray_menu = None
         self._tray_notified = False
+        self._instance_server = None
+        self._hotkey_filter = None
+        self._hotkey_id = 1
         self._setup_tray()
+        self._setup_global_hotkey()
+        if enable_instance_server:
+            self._setup_instance_server()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -1043,15 +1092,62 @@ class VideoWindow(QMainWindow):
 
     def _setup_tray(self):
         if not QSystemTrayIcon.isSystemTrayAvailable():
+            LOG.warning("system tray not available")
             return
         tray = QSystemTrayIcon(self._app_icon, self)
         tray.setToolTip(f"USBCam {APP_VERSION}")
-        tray_menu = QMenu(self)
+        tray_menu = QMenu()
+        self._populate_tray_menu(tray_menu)
         tray_menu.aboutToShow.connect(lambda: self._populate_tray_menu(tray_menu))
         tray.setContextMenu(tray_menu)
         tray.activated.connect(self._on_tray_activated)
         tray.show()
         self._tray = tray
+        self._tray_menu = tray_menu
+        LOG.info("system tray icon shown (visible=%s)", tray.isVisible())
+
+    def _setup_global_hotkey(self):
+        if os.name != "nt":
+            return
+        try:
+            import ctypes.wintypes
+            app = QApplication.instance()
+            if app is None:
+                return
+            hwnd = int(self.winId())
+            # Ctrl+Alt+U (MOD_ALT=1, MOD_CONTROL=2, MOD_NOREPEAT=0x4000, VK_U=0x55)
+            if ctypes.windll.user32.RegisterHotKey(hwnd, self._hotkey_id, 0x0001 | 0x0002 | 0x4000, 0x55):
+                flt = _HotkeyFilter(self._hotkey_id, self._toggle_tray_visibility)
+                app.installNativeEventFilter(flt)
+                self._hotkey_filter = flt
+                LOG.info("global hotkey Ctrl+Alt+U registered")
+        except Exception as exc:
+            LOG.debug("could not register global hotkey: %s", exc)
+
+    def _setup_instance_server(self):
+        QLocalServer.removeServer(INSTANCE_PIPE)
+        srv = QLocalServer(self)
+        if srv.listen(INSTANCE_PIPE):
+            srv.newConnection.connect(self._on_instance_message)
+            self._instance_server = srv
+        else:
+            LOG.warning("instance server failed: %s", srv.errorString())
+
+    def _on_instance_message(self):
+        if self._instance_server is None:
+            return
+        while self._instance_server.hasPendingConnections():
+            sock = self._instance_server.nextPendingConnection()
+            if sock is None:
+                continue
+            sock.waitForReadyRead(100)
+            cmd = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip().upper()
+            sock.disconnectFromServer()
+            sock.deleteLater()
+            if cmd == "HIDE":
+                self.hide_to_tray()
+            else:
+                self.show_from_tray()
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -1073,8 +1169,8 @@ class VideoWindow(QMainWindow):
             vtxt = " (Virtual camera active)" if self._vcam is not None else ""
             self._tray.showMessage(
                 "USBCam",
-                f"Minimized to system tray{vtxt}. Click tray icon to restore.",
-                QSystemTrayIcon.Information, 2500)
+                f"Hidden in tray{vtxt}. Restore via tray icon (^ arrow), Ctrl+Alt+U, or re-open USBCam.",
+                QSystemTrayIcon.Information, 3500)
 
     def show_from_tray(self):
         if self._last_image is not None and not self._last_image.isNull():
@@ -1402,7 +1498,7 @@ class VideoWindow(QMainWindow):
 
         menu.addSeparator()
         if self._tray is not None:
-            menu.addAction("Hide to tray (H)", self.hide_to_tray)
+            menu.addAction("Hide to tray (H / Ctrl+Alt+U)", self.hide_to_tray)
         menu.addAction("Open log file", self._open_log)
         menu.addAction("Quit USBCam", self.close)
         menu.exec(ev.globalPos())
@@ -1517,6 +1613,18 @@ class VideoWindow(QMainWindow):
         self._move_offset = None
 
     def closeEvent(self, ev):
+        if self._hotkey_filter is not None and os.name == "nt":
+            try:
+                ctypes.windll.user32.UnregisterHotKey(int(self.winId()), self._hotkey_id)
+                app = QApplication.instance()
+                if app is not None:
+                    app.removeNativeEventFilter(self._hotkey_filter)
+            except Exception:
+                pass
+            self._hotkey_filter = None
+        if self._instance_server is not None:
+            self._instance_server.close()
+            self._instance_server = None
         if self._tray is not None:
             self._tray.hide()
         self._stop_vcam()
@@ -1529,11 +1637,24 @@ class VideoWindow(QMainWindow):
 
 def main():
     setup_logging()
+    app = QApplication(sys.argv)
+
+    # Single-instance check: if USBCam is already running (even hidden in tray),
+    # wake it up instead of launching a second broken instance.
+    probe = QLocalSocket()
+    probe.connectToServer(INSTANCE_PIPE)
+    if probe.waitForConnected(150):
+        cmd = b"HIDE\n" if "--tray" in sys.argv[1:] else b"SHOW\n"
+        probe.write(cmd)
+        probe.waitForBytesWritten(200)
+        probe.disconnectFromServer()
+        LOG.info("signaled existing USBCam instance (%s)", cmd.decode().strip())
+        return
+
     LOG.info("USBCam %s starting on Python %s (AV=%s, numpy=%s, vcam=%s)",
              APP_VERSION, sys.version.replace("\n", " "),
              AV_AVAILABLE, NUMPY_AVAILABLE, VIRTUAL_CAM_AVAILABLE)
-    app = QApplication(sys.argv)
-    win = VideoWindow()
+    win = VideoWindow(enable_instance_server=True)
     app.setWindowIcon(win._app_icon)
     win.resize(1280, 720)
     if "--tray" in sys.argv[1:]:
