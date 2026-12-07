@@ -17,6 +17,7 @@ try:
     import ctypes.wintypes
 except ImportError:
     pass
+import faulthandler
 import json
 import logging
 import os
@@ -136,6 +137,11 @@ def setup_logging():
         handler.setFormatter(logging.Formatter(
             "%(asctime)s %(levelname)s %(threadName)s %(message)s"))
         LOG.addHandler(handler)
+        try:
+            fault_fh = open(folder / "usbcam_fault.log", "a", encoding="utf-8")
+            faulthandler.enable(file=fault_fh, all_threads=True)
+        except Exception:
+            pass
     except Exception:
         LOG.addHandler(logging.NullHandler())
 
@@ -781,7 +787,7 @@ class FrameReader(threading.Thread):
         self._config_bytes = b""
 
     def _ensure_decoder(self, codec_id: int):
-        if not AV_AVAILABLE:
+        if not AV_AVAILABLE or codec_id not in (CODEC_H264, CODEC_HEVC):
             return None
         if self._codec_ctx is not None and self._decoder_codec_id == codec_id:
             return self._codec_ctx
@@ -961,9 +967,11 @@ class FrameReader(threading.Thread):
             return None
 
         if is_config:
+            if not data:
+                return None
             self._config_bytes = data
             try:
-                ctx.decode(av.Packet(data))
+                ctx.decode(self._make_av_packet(data))
             except Exception:
                 pass
             return None
@@ -973,8 +981,11 @@ class FrameReader(threading.Thread):
             packet_bytes = self._config_bytes + data
             self._config_bytes = b""
 
+        if not packet_bytes:
+            return None
+
         try:
-            frames = ctx.decode(av.Packet(packet_bytes))
+            frames = ctx.decode(self._make_av_packet(packet_bytes))
         except Exception as exc:
             LOG.debug("video decode error (%s), requesting IDR: %s",
                       CODEC_NAMES.get(codec_id, codec_id), exc)
@@ -991,6 +1002,17 @@ class FrameReader(threading.Thread):
         h, w, _ = bgra.shape
         img = QImage(bgra.data, w, h, w * 4, QImage.Format_RGB32)
         return img, bgra, rot_deg
+
+    @staticmethod
+    def _make_av_packet(data: bytes):
+        # av.Packet(bytes) wraps Python memory directly with 0 trailing padding,
+        # causing FFmpeg's H.264/HEVC RBSP/start-code scanner to segfault when a
+        # packet ends near a page boundary. av.Packet(int) uses av_new_packet(),
+        # which allocates AV_INPUT_BUFFER_PADDING_SIZE (64) zeroed bytes.
+        pkt = av.Packet(len(data))
+        if data:
+            pkt.update(data)
+        return pkt
 
     @staticmethod
     def recv_exact(s, n):
@@ -1060,6 +1082,7 @@ class VideoWindow(QMainWindow):
         self._fps_t0 = time.time()
         self._fps = 0.0
         self._status = "Starting..."
+        self._last_logged_status = None
         self._last_frame_at = 0.0
         self._transport = ""
         self._codec_id = CODEC_JPEG
@@ -1203,7 +1226,10 @@ class VideoWindow(QMainWindow):
             self.update()
 
     def _on_adb_status(self, msg):
-        LOG.info("status: %s", msg.replace("\n", " | "))
+        flat = msg.replace("\n", " | ")
+        if flat != self._last_logged_status:
+            self._last_logged_status = flat
+            LOG.info("status: %s", flat)
         self._set_status(self._with_vcam(msg))
 
     def _with_vcam(self, msg):

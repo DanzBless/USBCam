@@ -1,4 +1,5 @@
 """End-to-end tests for H.264, HEVC, JPEG, rotation, sharpen, remote commands, and Wi-Fi discovery."""
+import ctypes
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from fractions import Fraction
@@ -135,7 +136,23 @@ def test_wifi_discovery():
         d.stop()
 
 
+def test_av_packet_padding():
+    for sz in (17, 4094, 4096, 31130):
+        payload = bytes([0xAA]) * sz
+        pkt = receiver.FrameReader._make_av_packet(payload)
+        assert pkt.size == sz and pkt.buffer_size == sz
+        tail = (ctypes.c_ubyte * 64).from_address(pkt.buffer_ptr + sz)
+        assert all(b == 0 for b in tail), f"Missing zero padding at size {sz}"
+
+    reader = receiver.FrameReader(host="127.0.0.1", port=18422)
+    assert reader._decode_packet(receiver.CODEC_H264, 0, False, True, b"") is None
+    assert reader._decode_packet(receiver.CODEC_H264, 0, True, False, b"") is None
+    assert reader._decode_packet(99, 0, False, True, b"\x00\x00\x00\x01") is None
+
+
 if __name__ == "__main__":
+    test_av_packet_padding()
+    print("AVPacket padding + empty/unknown-codec guard tests OK")
     test_tcp_protocols()
     print("TCP H.264 / JPEG / rotation / sharpen / CMD tests OK")
     test_wifi_discovery()
