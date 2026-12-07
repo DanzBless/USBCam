@@ -1499,6 +1499,10 @@ class VideoWindow(QMainWindow):
         menu.addSeparator()
         if self._tray is not None:
             menu.addAction("Hide to tray (H / Ctrl+Alt+U)", self.hide_to_tray)
+            if os.name == "nt":
+                menu.addAction("Taskbar tray icon settings...",
+                               lambda: os.startfile("ms-settings:taskbar"))
+        menu.addAction("Minimize to taskbar", self.showMinimized)
         menu.addAction("Open log file", self._open_log)
         menu.addAction("Quit USBCam", self.close)
         menu.exec(ev.globalPos())
@@ -1637,7 +1641,14 @@ class VideoWindow(QMainWindow):
 
 def main():
     setup_logging()
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DanzBless.USBCam.2")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setApplicationName("USBCam")
+    app.setApplicationDisplayName("USBCam")
 
     # Single-instance check: if USBCam is already running (even hidden in tray),
     # wake it up instead of launching a second broken instance.
