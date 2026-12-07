@@ -1,10 +1,15 @@
 @echo off
-rem Windows entry point for the USBCam receiver.
+rem Windows entry point for the USBCam receiver (launches without keeping CMD open).
 setlocal
 cd /d "%~dp0"
-if exist "..\.venv\Scripts\python.exe" (
-  "..\.venv\Scripts\python.exe" receiver.py %*
-  exit /b %errorlevel%
+if exist "..\.venv\Scripts\pythonw.exe" (
+  start "" "..\.venv\Scripts\pythonw.exe" receiver.py %*
+  exit /b 0
+)
+where pythonw >nul 2>nul
+if not errorlevel 1 (
+  start "" pythonw receiver.py %*
+  exit /b 0
 )
 where python >nul 2>nul
 if errorlevel 1 (
@@ -12,4 +17,4 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-python receiver.py %*
+start "" python receiver.py %*
