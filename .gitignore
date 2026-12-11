@@ -1,6 +1,7 @@
 # Build artifacts
 .venv/
 build/
+dist/
 pc/dist/
 pc/__pycache__/
 android/app/build/
